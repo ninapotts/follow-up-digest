@@ -19,6 +19,7 @@ jobs:
       GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
       GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
       DIGEST_TO: ${{ secrets.DIGEST_TO }}
+      OWNER_CALENDAR: ${{ secrets.OWNER_CALENDAR }}
     steps:
       - uses: actions/checkout@v4
 

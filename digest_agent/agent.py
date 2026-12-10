@@ -17,6 +17,11 @@ LOOKAHEAD_DAYS = 180     # how far ahead to look for upcoming bookings
 CHUNK_DAYS = 30          # ask Acuity for this many days at a time
 MAX_PER_REQUEST = 1000
 
+# The owner's own calendar name in Acuity (each coach has a calendar).
+# Sessions on this calendar get "see you tomorrow" texts; sessions with
+# other coaches get "you've got a session with Coach ___" texts.
+OWNER_CALENDAR = os.getenv("OWNER_CALENDAR", "").strip()
+
 # Win-back rules (days = days since their last visit)
 MAX_DAYS_SINCE_LAST = 100   # gone longer than this: never contact
 REGULAR_MIN_VISITS = 3
@@ -179,7 +184,9 @@ def get_upcoming_sessions(days_ahead: int = 1) -> dict:
 
     Returns:
         A dict with "date" and "sessions": each session has id, name, phone,
-        time (like "4:00 PM"), session_type and calendar, sorted by time.
+        time (like "4:00 PM"), session_type, coach (the Acuity calendar name)
+        and with_owner (True if the session is with the owner himself),
+        sorted by time.
         Or a dict with "error" if Acuity failed.
     """
     day = date.today() + timedelta(days=days_ahead)
@@ -200,8 +207,11 @@ def get_upcoming_sessions(days_ahead: int = 1) -> dict:
             "time": when.strftime("%I:%M %p").lstrip("0"),
             "sort_time": when.isoformat(),
             "session_type": (appt.get("type") or "").strip(),
-            "calendar": (appt.get("calendar") or "").strip(),
+            "coach": (appt.get("calendar") or "").strip(),
         })
+        coach = sessions[-1]["coach"]
+        sessions[-1]["with_owner"] = bool(
+            OWNER_CALENDAR and OWNER_CALENDAR.lower() in coach.lower())
     sessions.sort(key=lambda s: s["sort_time"])
     for s in sessions:
         s.pop("sort_time")
@@ -214,12 +224,15 @@ def get_booking_summary() -> dict:
     for an overview or to check that the connection and data work."""
     try:
         me = acuity_get("/me")
+        calendars = acuity_get("/calendars")
         clients = load_clients()
     except Exception as e:
         return friendly_error(e)
     all_dates = [d for c in clients.values() for d, _ in c["past"] + c["upcoming"]]
     return {
         "business": me.get("name"),
+        "coach_calendars": [c.get("name") for c in calendars],
+        "owner_calendar_setting": OWNER_CALENDAR or "(not set)",
         "total_clients": len(clients),
         "clients_with_upcoming": sum(1 for c in clients.values() if c["upcoming"]),
         "earliest_appointment": min(all_dates).isoformat() if all_dates else None,
@@ -250,9 +263,18 @@ root_agent = Agent(
         "SESSION REMINDERS: call get_upcoming_sessions (days_ahead=1 unless "
         "told otherwise). Write a short reminder for each session with the "
         "first name, the day (tomorrow or today), the time and the session "
-        "type, like a coach confirming a session.\n\n"
+        "type. Who the session is with matters:\n"
+        "- with_owner is true: he is coaching it himself, so write in first "
+        "person, like 'see you tomorrow at 5 for private training'.\n"
+        "- with_owner is false: another coach is running it, so name them, "
+        "like 'you've got private training tomorrow at 5 with Coach Alex'. "
+        "Use the coach field: if it already starts with 'Coach', use it as "
+        "written (never 'Coach Coach'); otherwise write 'Coach' plus their "
+        "first name. Never say 'see you' "
+        "or 'our session' for these.\n\n"
         "If a tool returns an error, explain it plainly instead of guessing. "
-        "For an overview or a connection check, call get_booking_summary."
+        "For an overview, a connection check, or a list of coaches, call "
+        "get_booking_summary."
     ),
     tools=[get_win_back_list, get_upcoming_sessions, get_booking_summary],
 )

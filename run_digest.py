@@ -175,7 +175,9 @@ def build_sessions(data: dict, drafts: dict):
         if s["time"] != current_time:
             current_time = s["time"]
             parts.append(f'<h3 style="margin:22px 0 2px;">🕓 {current_time}</h3>')
-        details = html.escape(" · ".join(x for x in [s["session_type"], s["calendar"]] if x))
+        coach = "with you" if s.get("with_owner") else (
+            f'with {s["coach"]}' if s.get("coach") else "")
+        details = html.escape(" · ".join(x for x in [s["session_type"], coach] if x))
         parts.append(card(s["name"], details, s["phone"], drafts.get(str(s["id"]), "")))
     return (f"Reminders: {len(sessions)} session(s) tomorrow",
             page(title, f"{len(sessions)} player(s) to remind", "".join(parts)))
