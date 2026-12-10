@@ -1,7 +1,9 @@
 """Runs the digest agent once and emails the result.
 
-Run it locally:   python run_digest.py
-GitHub Actions runs this same file every morning.
+    python run_digest.py winback    -> "Players to win back" email
+    python run_digest.py sessions   -> "Tomorrow's sessions" email
+
+GitHub Actions runs both every morning.
 """
 import asyncio
 import html
@@ -9,6 +11,7 @@ import json
 import os
 import re
 import smtplib
+import sys
 from datetime import date
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -24,32 +27,48 @@ from google.adk.runners import Runner  # noqa: E402
 from google.adk.sessions import InMemorySessionService  # noqa: E402
 from google.genai import types  # noqa: E402
 
-from digest_agent.agent import root_agent  # noqa: E402
+from digest_agent.agent import (  # noqa: E402
+    get_upcoming_sessions,
+    get_win_back_list,
+    root_agent,
+)
 
 GMAIL_ADDRESS = os.environ["GMAIL_ADDRESS"]          # the account that sends
 GMAIL_APP_PASSWORD = os.environ["GMAIL_APP_PASSWORD"]
 DIGEST_TO = os.environ["DIGEST_TO"]                  # who gets the digest
 
-PROMPT = (
-    "Build today's digest. Call get_lapsed_clients with the default settings. "
-    "Reply with ONLY a JSON array and nothing else, no code fences. Each item: "
-    '{"name": ..., "phone": ..., "days_since_last_visit": ..., '
-    '"total_past_visits": ..., "last_session_type": ..., "draft": ...} '
-    'where "draft" is the text message you wrote for that person. '
-    "If nobody qualifies, reply with []."
+JSON_RULES = (
+    "Reply with ONLY a JSON array and nothing else, no code fences. "
+    'Each item: {"id": <the person\'s id exactly as the tool gave it>, '
+    '"draft": <the text message you wrote>}. '
+    "Include every person the tool returned. If there is nobody, reply []."
 )
+PROMPTS = {
+    "winback": "Build today's win-back digest. Call get_win_back_list. " + JSON_RULES,
+    "sessions": "Build tomorrow's session reminders. Call get_upcoming_sessions "
+                "with days_ahead=1. " + JSON_RULES,
+}
+
+SECTIONS = [
+    ("regulars_slipping", "🔥 Regulars slipping",
+     "Came 3+ times, but nothing booked in 2–6 weeks."),
+    ("new_players", "👋 New players",
+     "Came once or twice in the last 6 weeks and haven't booked again."),
+    ("been_a_while", "🕰️ Been a while",
+     "Haven't been in for 7–14 weeks."),
+]
 
 
 # ---------------------------------------------------------------------------
 # 1. Run the agent once, with no chat window
 # ---------------------------------------------------------------------------
-async def run_agent() -> str:
+async def run_agent(prompt: str) -> str:
     app_name = "digest_app"
     sessions = InMemorySessionService()
     session = await sessions.create_session(app_name=app_name, user_id="daily")
     runner = Runner(agent=root_agent, app_name=app_name, session_service=sessions)
 
-    message = types.Content(role="user", parts=[types.Part(text=PROMPT)])
+    message = types.Content(role="user", parts=[types.Part(text=prompt)])
     final_text = ""
     async for event in runner.run_async(
         user_id="daily", session_id=session.id, new_message=message
@@ -59,28 +78,25 @@ async def run_agent() -> str:
     return final_text
 
 
-def parse_people(text: str) -> list:
-    """Pulls the JSON array out of the agent's answer."""
+def parse_drafts(text: str) -> dict:
+    """Turns the agent's JSON answer into {id: draft}."""
     match = re.search(r"\[.*\]", text, re.DOTALL)
     if not match:
         raise ValueError(f"Agent did not return a list. It said:\n{text}")
-    return json.loads(match.group(0))
+    return {str(item["id"]): item["draft"] for item in json.loads(match.group(0))}
 
 
 # ---------------------------------------------------------------------------
-# 2. Build the email
+# 2. Phone numbers and text links
+#    Names and phones always come straight from Acuity, never from the agent.
 # ---------------------------------------------------------------------------
 US_PHONE = re.compile(r"(?:\+?1[\s.\-]?)?\(?(\d{3})\)?[\s.\-]?(\d{3})[\s.\-]?(\d{4})")
 
 
 def clean_phone(phone: str) -> str:
-    """Pulls the FIRST real US phone number out of whatever Acuity stored
-    (handles '(619) 555-1234', '+1 619.555.1234', two numbers in one field,
-    extensions, etc.). Returns '+16195551234', or '' if none found."""
+    """First real US number in the field, as +16195551234 ('' if none)."""
     match = US_PHONE.search(str(phone or ""))
-    if not match:
-        return ""
-    return "+1" + "".join(match.groups())
+    return "+1" + "".join(match.groups()) if match else ""
 
 
 def pretty_phone(phone: str) -> str:
@@ -92,41 +108,77 @@ def sms_link(phone: str, message: str) -> str:
     return f"sms:{clean_phone(phone)}?&body={quote(message)}"
 
 
-def build_html(people: list) -> str:
-    today = date.today().strftime("%A, %B %-d")
-    if not people:
-        body = "<p>Nobody needs a follow-up today. 🎉</p>"
-    else:
-        cards = []
-        for p in people:
-            name = html.escape(str(p.get("name", "")))
-            first = html.escape(str(p.get("name", "")).split(" ")[0])
-            draft = str(p.get("draft", ""))
-            cards.append(f"""
-            <div style="border:1px solid #ddd;border-radius:10px;padding:14px;margin:12px 0;">
-              <div style="font-size:17px;font-weight:bold;">{name}</div>
-              <div style="color:#666;font-size:14px;margin:4px 0 10px;">
-                {p.get("total_past_visits", "?")} visits · last came
-                {p.get("days_since_last_visit", "?")} days ago
-                · {html.escape(str(p.get("last_session_type", "")))}
-                <br>{pretty_phone(p.get("phone", ""))}
-              </div>
-              <div style="background:#f5f5f5;border-radius:8px;padding:10px;font-size:15px;">
-                {html.escape(draft)}
-              </div>
-              <a href="{sms_link(p.get("phone", ""), draft)}"
-                 style="display:inline-block;margin-top:10px;background:#1a73e8;color:#fff;
-                        text-decoration:none;padding:10px 16px;border-radius:8px;font-weight:bold;">
-                Text {first}
-              </a>
-            </div>""")
-        body = "".join(cards)
+# ---------------------------------------------------------------------------
+# 3. Build the emails
+# ---------------------------------------------------------------------------
+def card(name: str, details: str, phone: str, draft: str) -> str:
+    first = html.escape(name.split(" ")[0]) if name else "them"
+    button = (
+        f'<a href="{sms_link(phone, draft)}" style="display:inline-block;margin-top:10px;'
+        f'background:#1a73e8;color:#fff;text-decoration:none;padding:10px 16px;'
+        f'border-radius:8px;font-weight:bold;">Text {first}</a>'
+        if clean_phone(phone) else
+        '<div style="margin-top:10px;color:#b00;">No phone number on file</div>'
+    )
+    return f"""
+    <div style="border:1px solid #ddd;border-radius:10px;padding:14px;margin:10px 0;">
+      <div style="font-size:17px;font-weight:bold;">{html.escape(name)}</div>
+      <div style="color:#666;font-size:14px;margin:4px 0 10px;">
+        {details}<br>{pretty_phone(phone)}</div>
+      <div style="background:#f5f5f5;border-radius:8px;padding:10px;font-size:15px;">
+        {html.escape(draft)}</div>
+      {button}
+    </div>"""
+
+
+def page(title: str, subtitle: str, body: str) -> str:
     return f"""<html><body style="font-family:-apple-system,Helvetica,Arial,sans-serif;
         max-width:520px;margin:auto;padding:12px;">
-        <h2 style="margin-bottom:4px;">Players to reach out to</h2>
-        <div style="color:#666;">{today}</div>
-        {body}
-        </body></html>"""
+        <h2 style="margin-bottom:2px;">{title}</h2>
+        <div style="color:#666;margin-bottom:8px;">{subtitle}</div>
+        {body}</body></html>"""
+
+
+def build_winback(data: dict, drafts: dict):
+    total = sum(len(data.get(key, [])) for key, _, _ in SECTIONS)
+    today = date.today().strftime("%A, %B %d")
+    if total == 0:
+        return "Win-back: nobody to text today", page(
+            "Players to win back", today, "<p>Nobody needs a follow-up today.</p>")
+
+    parts = []
+    for key, title, why in SECTIONS:
+        people = data.get(key, [])
+        if not people:
+            continue
+        parts.append(
+            f'<h3 style="margin:22px 0 2px;">{title} ({len(people)})</h3>'
+            f'<div style="color:#666;font-size:14px;">{why}</div>')
+        for p in people:
+            details = (f'{p["total_past_visits"]} visits · last came '
+                       f'{p["days_since_last_visit"]} days ago · '
+                       f'{html.escape(p["last_session_type"])}')
+            parts.append(card(p["name"], details, p["phone"],
+                              drafts.get(str(p["id"]), "")))
+    return (f"Win-back: {total} player(s) to text",
+            page("Players to win back", today, "".join(parts)))
+
+
+def build_sessions(data: dict, drafts: dict):
+    sessions = data.get("sessions", [])
+    title = f"Sessions for {data.get('date', 'tomorrow')}"
+    if not sessions:
+        return "No sessions tomorrow", page(title, "", "<p>Nothing booked tomorrow.</p>")
+
+    parts, current_time = [], None
+    for s in sessions:
+        if s["time"] != current_time:
+            current_time = s["time"]
+            parts.append(f'<h3 style="margin:22px 0 2px;">🕓 {current_time}</h3>')
+        details = html.escape(" · ".join(x for x in [s["session_type"], s["calendar"]] if x))
+        parts.append(card(s["name"], details, s["phone"], drafts.get(str(s["id"]), "")))
+    return (f"Reminders: {len(sessions)} session(s) tomorrow",
+            page(title, f"{len(sessions)} player(s) to remind", "".join(parts)))
 
 
 def send_email(subject: str, html_body: str) -> None:
@@ -142,11 +194,22 @@ def send_email(subject: str, html_body: str) -> None:
 
 # ---------------------------------------------------------------------------
 def main() -> None:
-    answer = asyncio.run(run_agent())
-    people = parse_people(answer)
-    subject = f"Daily follow-ups: {len(people)} player(s) to text"
-    send_email(subject, build_html(people))
-    print(f"Sent digest with {len(people)} people to {DIGEST_TO}")
+    mode = sys.argv[1] if len(sys.argv) > 1 else "winback"
+    if mode not in PROMPTS:
+        sys.exit("Usage: python run_digest.py [winback|sessions]")
+
+    # The data comes straight from the code (names, phones, dates).
+    data = get_win_back_list() if mode == "winback" else get_upcoming_sessions(1)
+    if "error" in data:
+        sys.exit(f"Acuity problem: {data['error']}")
+
+    # The agent writes the texts.
+    drafts = parse_drafts(asyncio.run(run_agent(PROMPTS[mode])))
+
+    builder = build_winback if mode == "winback" else build_sessions
+    subject, html_body = builder(data, drafts)
+    send_email(subject, html_body)
+    print(f"Sent '{subject}' to {DIGEST_TO}")
 
 
 if __name__ == "__main__":

@@ -11,6 +11,14 @@ jobs:
   digest:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      GOOGLE_GENAI_USE_VERTEXAI: "FALSE"
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      ACUITY_USER_ID: ${{ secrets.ACUITY_USER_ID }}
+      ACUITY_API_KEY: ${{ secrets.ACUITY_API_KEY }}
+      GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+      GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+      DIGEST_TO: ${{ secrets.DIGEST_TO }}
     steps:
       - uses: actions/checkout@v4
 
@@ -21,13 +29,9 @@ jobs:
       - name: Install packages
         run: pip install -r requirements.txt
 
-      - name: Build and send the digest
-        run: python run_digest.py
-        env:
-          GOOGLE_GENAI_USE_VERTEXAI: "FALSE"
-          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
-          ACUITY_USER_ID: ${{ secrets.ACUITY_USER_ID }}
-          ACUITY_API_KEY: ${{ secrets.ACUITY_API_KEY }}
-          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
-          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-          DIGEST_TO: ${{ secrets.DIGEST_TO }}
+      - name: Session reminders email
+        run: python run_digest.py sessions
+
+      - name: Win-back email
+        if: always()   # still send this one even if the first email failed
+        run: python run_digest.py winback

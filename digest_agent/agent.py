@@ -1,5 +1,5 @@
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 import requests
@@ -12,15 +12,21 @@ ACUITY_USER_ID = os.getenv("ACUITY_USER_ID")
 ACUITY_API_KEY = os.getenv("ACUITY_API_KEY")
 ACUITY_BASE_URL = "https://acuityscheduling.com/api/v1"
 
-# How far back to look for past appointments, and how far ahead for
-# upcoming ones. Bigger numbers = more history, slightly slower.
-LOOKBACK_DAYS = 365
-LOOKAHEAD_DAYS = 180
-
-# Acuity is asked for appointments one chunk of days at a time, so busy
-# months never hit the per-request limit.
-CHUNK_DAYS = 30
+LOOKBACK_DAYS = 365      # how much history to read
+LOOKAHEAD_DAYS = 180     # how far ahead to look for upcoming bookings
+CHUNK_DAYS = 30          # ask Acuity for this many days at a time
 MAX_PER_REQUEST = 1000
+
+# Win-back rules (days = days since their last visit)
+MAX_DAYS_SINCE_LAST = 100   # gone longer than this: never contact
+REGULAR_MIN_VISITS = 3
+REGULAR_MIN_DAYS, REGULAR_MAX_DAYS = 14, 45
+NEW_MAX_VISITS = 2
+NEW_MIN_DAYS, NEW_MAX_DAYS = 7, 45
+WHILE_MIN_DAYS = 46         # "been a while" runs from here to MAX_DAYS_SINCE_LAST
+
+# How many people per section, so the email stays short
+SECTION_LIMITS = {"regulars_slipping": 5, "new_players": 4, "been_a_while": 3}
 
 
 # ---------------------------------------------------------------------------
@@ -40,12 +46,9 @@ def acuity_get(path: str, params: Optional[dict] = None):
     return response.json()
 
 
-def fetch_appointments() -> list:
-    """Gets all non-canceled appointments in the lookback/lookahead window."""
-    start = date.today() - timedelta(days=LOOKBACK_DAYS)
-    end = date.today() + timedelta(days=LOOKAHEAD_DAYS)
-    appointments = []
-    seen_ids = set()
+def fetch_appointments(start: date, end: date) -> list:
+    """Gets all non-canceled appointments between two dates (inclusive)."""
+    appointments, seen_ids = [], set()
     chunk_start = start
     while chunk_start <= end:
         chunk_end = min(chunk_start + timedelta(days=CHUNK_DAYS - 1), end)
@@ -69,32 +72,34 @@ def client_key(appt: dict) -> str:
     return email or phone
 
 
-def appt_date(appt: dict) -> Optional[date]:
-    """Reads the date from Acuity's 'datetime' field, e.g. 2026-12-03T10:00:00-0800."""
-    text = (appt.get("datetime") or "")[:10]
+def appt_datetime(appt: dict) -> Optional[datetime]:
+    """Reads Acuity's 'datetime' field, e.g. 2026-12-03T16:00:00-0800,
+    as the business's local time."""
     try:
-        return date.fromisoformat(text)
+        return datetime.strptime((appt.get("datetime") or "")[:19], "%Y-%m-%dT%H:%M:%S")
     except ValueError:
         return None
 
 
 def load_clients() -> dict:
     """Builds one summary per client from the Acuity appointments."""
-    clients = {}
     today = date.today()
-    for appt in fetch_appointments():
-        key = client_key(appt)
-        when = appt_date(appt)
+    appts = fetch_appointments(today - timedelta(days=LOOKBACK_DAYS),
+                               today + timedelta(days=LOOKAHEAD_DAYS))
+    clients = {}
+    for appt in appts:
+        key, when = client_key(appt), appt_datetime(appt)
         if not key or not when:
             continue
         c = clients.setdefault(key, {
+            "id": key,
             "name": f'{appt.get("firstName", "")} {appt.get("lastName", "")}'.strip(),
             "phone": (appt.get("phone") or "").strip(),
             "past": [],
             "upcoming": [],
         })
-        bucket = "upcoming" if when > today else "past"
-        c[bucket].append((when, (appt.get("type") or "").strip()))
+        bucket = "upcoming" if when.date() > today else "past"
+        c[bucket].append((when.date(), (appt.get("type") or "").strip()))
     return clients
 
 
@@ -113,46 +118,94 @@ def friendly_error(e: Exception) -> dict:
 # TOOLS
 # The code makes the yes/no decisions; the agent only writes the messages.
 # ---------------------------------------------------------------------------
-def get_lapsed_clients(min_days_since_last: int = 14, min_past_visits: int = 1) -> dict:
-    """Finds clients who have trained before but have nothing booked now.
-
-    A client counts as lapsed when their most recent past appointment was at
-    least `min_days_since_last` days ago AND they have no upcoming appointment.
-
-    Args:
-        min_days_since_last: Days since their last appointment before they
-            count as lapsed.
-        min_past_visits: Only include clients with at least this many past
-            appointments (use 2 or more to focus on regulars).
+def get_win_back_list() -> dict:
+    """Finds players to reach out to, already sorted into three priority
+    sections. Nobody with an upcoming booking, and nobody gone more than
+    100 days, is ever included.
 
     Returns:
-        A dict with "clients": lapsed clients, longest gap first, each with
-        name, phone, last visit date, days since last visit, last session
-        type, and total past visits. Or a dict with "error" if Acuity failed.
+        A dict with three lists, in priority order:
+        - "regulars_slipping": 3+ visits, last came 14-45 days ago.
+        - "new_players": 1-2 visits, last came 7-45 days ago.
+        - "been_a_while": last came 46-100 days ago.
+        Each person has id, name, phone, last_visit, days_since_last_visit,
+        last_session_type and total_past_visits.
+        Or a dict with "error" if Acuity failed.
     """
     try:
         clients = load_clients()
     except Exception as e:
         return friendly_error(e)
 
-    results = []
+    sections = {"regulars_slipping": [], "new_players": [], "been_a_while": []}
     for c in clients.values():
-        if c["upcoming"] or len(c["past"]) < min_past_visits:
+        if c["upcoming"] or not c["past"]:
             continue
         last_date, last_type = max(c["past"])
         days = (date.today() - last_date).days
-        if days < min_days_since_last:
+        visits = len(c["past"])
+        if days > MAX_DAYS_SINCE_LAST:
             continue
-        results.append({
+
+        person = {
+            "id": c["id"],
             "name": c["name"],
             "phone": c["phone"],
             "last_visit": last_date.isoformat(),
             "days_since_last_visit": days,
             "last_session_type": last_type,
-            "total_past_visits": len(c["past"]),
+            "total_past_visits": visits,
+        }
+        if days >= WHILE_MIN_DAYS:
+            sections["been_a_while"].append(person)
+        elif visits >= REGULAR_MIN_VISITS and REGULAR_MIN_DAYS <= days <= REGULAR_MAX_DAYS:
+            sections["regulars_slipping"].append(person)
+        elif visits <= NEW_MAX_VISITS and NEW_MIN_DAYS <= days <= NEW_MAX_DAYS:
+            sections["new_players"].append(person)
+
+    # Sort each section, then trim to its limit.
+    sections["regulars_slipping"].sort(key=lambda p: (-p["total_past_visits"], p["days_since_last_visit"]))
+    sections["new_players"].sort(key=lambda p: p["days_since_last_visit"])
+    sections["been_a_while"].sort(key=lambda p: (-p["total_past_visits"], p["days_since_last_visit"]))
+    return {name: people[:SECTION_LIMITS[name]] for name, people in sections.items()}
+
+
+def get_upcoming_sessions(days_ahead: int = 1) -> dict:
+    """Lists every booked session on one day, so the owner can send each
+    player a personal reminder.
+
+    Args:
+        days_ahead: Which day to look at. 1 = tomorrow, 0 = today.
+
+    Returns:
+        A dict with "date" and "sessions": each session has id, name, phone,
+        time (like "4:00 PM"), session_type and calendar, sorted by time.
+        Or a dict with "error" if Acuity failed.
+    """
+    day = date.today() + timedelta(days=days_ahead)
+    try:
+        appts = fetch_appointments(day, day)
+    except Exception as e:
+        return friendly_error(e)
+
+    sessions = []
+    for appt in appts:
+        when = appt_datetime(appt)
+        if not when or when.date() != day:
+            continue
+        sessions.append({
+            "id": str(appt.get("id")),
+            "name": f'{appt.get("firstName", "")} {appt.get("lastName", "")}'.strip(),
+            "phone": (appt.get("phone") or "").strip(),
+            "time": when.strftime("%I:%M %p").lstrip("0"),
+            "sort_time": when.isoformat(),
+            "session_type": (appt.get("type") or "").strip(),
+            "calendar": (appt.get("calendar") or "").strip(),
         })
-    results.sort(key=lambda r: r["days_since_last_visit"], reverse=True)
-    return {"clients": results}
+    sessions.sort(key=lambda s: s["sort_time"])
+    for s in sessions:
+        s.pop("sort_time")
+    return {"date": day.strftime("%A, %B %d"), "sessions": sessions}
 
 
 def get_booking_summary() -> dict:
@@ -164,7 +217,6 @@ def get_booking_summary() -> dict:
         clients = load_clients()
     except Exception as e:
         return friendly_error(e)
-
     all_dates = [d for c in clients.values() for d, _ in c["past"] + c["upcoming"]]
     return {
         "business": me.get("name"),
@@ -172,7 +224,6 @@ def get_booking_summary() -> dict:
         "clients_with_upcoming": sum(1 for c in clients.values() if c["upcoming"]),
         "earliest_appointment": min(all_dates).isoformat() if all_dates else None,
         "latest_appointment": max(all_dates).isoformat() if all_dates else None,
-        "looking_back_days": LOOKBACK_DAYS,
     }
 
 
@@ -180,21 +231,28 @@ root_agent = Agent(
     name="digest_agent",
     model="gemini-3.5-flash-lite",
     instruction=(
-        "You help a small sports training business owner bring back players "
-        "who used to train with him but have nothing booked right now.\n\n"
-        "When asked for the digest or who to reach out to:\n"
-        "1. Call get_lapsed_clients (min_days_since_last=14 unless told otherwise).\n"
-        "2. For each person, write a short, friendly text he can send from his "
-        "own phone. Use their first name, mention their last session type if "
-        "it helps, and invite them to book their next session.\n"
-        "3. Keep each text under 300 characters, casual and warm, no emojis, "
-        "no prices, no guilt-tripping, and do not invent details.\n"
-        "4. List each person as: name, days since last visit, total visits, "
-        "phone, then the draft text.\n"
-        "If nobody qualifies, say so. If a tool returns an error, explain it "
-        "plainly instead of guessing.\n\n"
-        "If asked for an overview or whether the data or Acuity connection "
-        "works, call get_booking_summary."
+        "You are the assistant to a soccer trainer who runs a small training "
+        "business. You draft text messages he sends personally from his own "
+        "phone. He dislikes anything that feels automated, so every text must "
+        "sound like he typed it himself: short, warm, casual, first name only, "
+        "one specific detail, no emojis, no prices, no marketing language, no "
+        "guilt-tripping, never invent details that are not in the data, and "
+        "under 300 characters.\n\n"
+        "WIN-BACK DIGEST: call get_win_back_list. Write a text for every person, "
+        "matched to their section:\n"
+        "- regulars_slipping: they are regulars; casual, like a coach who "
+        "noticed they have not been around; invite them back to training.\n"
+        "- new_players: they only came once or twice; ask how they felt about "
+        "their session and invite them to book the next one.\n"
+        "- been_a_while: low pressure and friendly; let them know he would love "
+        "to have them back whenever they are ready.\n"
+        "Mention their last session type only if it sounds natural.\n\n"
+        "SESSION REMINDERS: call get_upcoming_sessions (days_ahead=1 unless "
+        "told otherwise). Write a short reminder for each session with the "
+        "first name, the day (tomorrow or today), the time and the session "
+        "type, like a coach confirming a session.\n\n"
+        "If a tool returns an error, explain it plainly instead of guessing. "
+        "For an overview or a connection check, call get_booking_summary."
     ),
-    tools=[get_lapsed_clients, get_booking_summary],
+    tools=[get_win_back_list, get_upcoming_sessions, get_booking_summary],
 )
