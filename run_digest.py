@@ -70,11 +70,26 @@ def parse_people(text: str) -> list:
 # ---------------------------------------------------------------------------
 # 2. Build the email
 # ---------------------------------------------------------------------------
+US_PHONE = re.compile(r"(?:\+?1[\s.\-]?)?\(?(\d{3})\)?[\s.\-]?(\d{3})[\s.\-]?(\d{4})")
+
+
+def clean_phone(phone: str) -> str:
+    """Pulls the FIRST real US phone number out of whatever Acuity stored
+    (handles '(619) 555-1234', '+1 619.555.1234', two numbers in one field,
+    extensions, etc.). Returns '+16195551234', or '' if none found."""
+    match = US_PHONE.search(str(phone or ""))
+    if not match:
+        return ""
+    return "+1" + "".join(match.groups())
+
+
+def pretty_phone(phone: str) -> str:
+    p = clean_phone(phone)
+    return f"({p[2:5]}) {p[5:8]}-{p[8:]}" if p else "no phone on file"
+
+
 def sms_link(phone: str, message: str) -> str:
-    digits = "".join(ch for ch in str(phone) if ch.isdigit())
-    if len(digits) == 10:
-        digits = "1" + digits
-    return f"sms:+{digits}?&body={quote(message)}"
+    return f"sms:{clean_phone(phone)}?&body={quote(message)}"
 
 
 def build_html(people: list) -> str:
@@ -94,6 +109,7 @@ def build_html(people: list) -> str:
                 {p.get("total_past_visits", "?")} visits · last came
                 {p.get("days_since_last_visit", "?")} days ago
                 · {html.escape(str(p.get("last_session_type", "")))}
+                <br>{pretty_phone(p.get("phone", ""))}
               </div>
               <div style="background:#f5f5f5;border-radius:8px;padding:10px;font-size:15px;">
                 {html.escape(draft)}
