@@ -1,11 +1,10 @@
 name: Daily digest
 
+# Google Cloud Scheduler starts this every morning at an exact time
+# (see the Cloud Scheduler job "daily-digest"). GitHub's own schedule
+# was removed because it often ran hours late.
 on:
-  schedule:
-    # Times are in UTC. 14:45 UTC = 6:45am Pacific in winter
-    # (7:45am in summer, when daylight saving time is on).
-    - cron: "45 14 * * *"
-  workflow_dispatch: {}   # adds a "Run workflow" button for testing
+  workflow_dispatch: {}   # used by Cloud Scheduler, and the "Run workflow" button
 
 jobs:
   digest:
@@ -30,9 +29,5 @@ jobs:
       - name: Install packages
         run: pip install -r requirements.txt
 
-      - name: Session reminders email
-        run: python run_digest.py sessions
-
       - name: Win-back email
-        if: always()   # still send this one even if the first email failed
         run: python run_digest.py winback
