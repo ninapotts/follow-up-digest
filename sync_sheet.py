@@ -25,6 +25,34 @@ from digest_agent.agent import acuity_get, fetch_appointments  # noqa: E402
 
 LOOKBACK_DAYS = 730
 
+# Interest form answer -> master Sheet column (only ever fills BLANK cells).
+INTEREST_TO_MASTER = {
+    "birth_year": "Birth Year", "club": "Current Club", "team": "Current Team",
+    "positions": "Position(s)", "limitation": "Current limitations (Parent answer)",
+    "training_type": "Training Type (Interest)", "ideal_time": "Ideal Weekly Training Time",
+    "goals": "6-12 month goal", "anything_else": "Anything else you'd like to share with us?",
+}
+
+
+def interest_answers() -> dict:
+    """email / phone / player name -> master-column values from the interest form."""
+    if not os.getenv("INTEREST_SHEET_ID"):
+        return {}
+    try:
+        from digest_agent import interest as I
+        _ws, _cols, responses = I.load_responses()
+    except Exception as e:
+        print(f"(Could not read the interest form: {e})")
+        return {}
+    out = {}
+    for r in sorted(responses, key=lambda x: x["submitted"] or 0):   # newest answer wins
+        vals = {col: r[f] for f, col in INTEREST_TO_MASTER.items() if r.get(f)}
+        vals.update({f"Available: {d.upper()}": v for d, v in r["availability"].items() if v})
+        for k in (S.norm_email(r["email"]), S.norm_phone(r["phone"]), "name:" + S.norm_name(r["player"])):
+            if k and k != "name:":
+                out[k] = vals
+    return out
+
 # Which Acuity booking-form question fills which Sheet column.
 # (form name, question) -> Sheet column. Matching ignores case and spaces.
 FORM_FIELDS = {
@@ -77,7 +105,8 @@ def acuity_clients() -> list:
 # ---------------------------------------------------------------------------
 # 2. Decide what to change (no writing yet)
 # ---------------------------------------------------------------------------
-def plan(tab: "S.Tab", wait: "S.Tab", clients: list) -> dict:
+def plan(tab: "S.Tab", wait: "S.Tab", clients: list, form: dict = None) -> dict:
+    form = form or {}
     by_email, by_phone, by_name, by_last = {}, {}, defaultdict(list), defaultdict(list)
     for r, row in enumerate(tab.rows, start=2):
         e, ph, n = (S.norm_email(tab.get(row, "Email")), S.norm_phone(tab.get(row, "Phone")),
@@ -104,9 +133,11 @@ def plan(tab: "S.Tab", wait: "S.Tab", clients: list) -> dict:
                 continue
             row = matches[0] if matches else None
 
+        from_form = (form.get(e) or form.get(ph) or form.get("name:" + n) or {})
+        p["form_answers"] = from_form
         if row:
             values = {"Email": p["email"], "Phone": p["phone"], "Acuity Name": p["name"],
-                      **p["answers"]}
+                      **from_form, **p["answers"]}
             for col, val in values.items():
                 if val and tab.has(col) and not tab.get(tab.rows[row - 2], col):
                     fills.append((row, col, val, tab.get(tab.rows[row - 2], "Player Name")))
@@ -148,7 +179,7 @@ def apply(sh, tab: "S.Tab", changes: dict) -> None:
         row = [""] * len(tab.headers)
         values = {"Player Name": p["name"], "Email": p["email"], "Phone": p["phone"],
                   "Acuity Name": p["name"], "Added By": stamp, "Coach Notes": p["notes"],
-                  **p["answers"]}
+                  **p.get("form_answers", {}), **p["answers"]}
         for col, val in values.items():
             if tab.has(col):
                 row[tab.col[S.norm_header(col)]] = val
@@ -182,7 +213,7 @@ def main() -> None:
                 tab.headers.append(c)
 
     clients = acuity_clients()
-    changes = plan(tab, S.waitlist(sh), clients)
+    changes = plan(tab, S.waitlist(sh), clients, interest_answers())
 
     print(f"\n{len(clients)} Acuity clients checked against {len(tab.rows)} Sheet rows.")
     print(f"  {len(changes['fills'])} blank cells to fill")

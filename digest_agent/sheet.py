@@ -235,6 +235,10 @@ SETTINGS = {
     "limit_new_to_group": (3, "Max new-to-this-group suggestions per group (only for spots still open)"),
     "play_up_years": (1, "How many years younger a highly rated player can be to play up"),
     "rating_tolerance": (1, "How many steps below the group's usual rating a same-age player can be (A-, B+ ... = steps)"),
+    # New Player Interest Form email
+    "follow_up_days": (14, "Days after contacting a form sign-up (with no booking) before suggesting a follow-up"),
+    "limit_interest_new": (10, "Max new form sign-ups shown per email"),
+    "limit_interest_followup": (6, "Max follow-ups shown per email"),
     # Camps
     "camp_keyword": ("camp", "Appointment types containing this word count as camps (comma-separate several)"),
     "camp_days": (30, "Follow up with campers from camps in the last this-many days"),

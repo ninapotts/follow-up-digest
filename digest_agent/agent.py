@@ -654,6 +654,174 @@ def get_group_suggestions(day: str = "today", session: str = "") -> dict:
 
 
 # ---------------------------------------------------------------------------
+# NEW PLAYER INTEREST FORM
+# ---------------------------------------------------------------------------
+def match_bookings(responses: list, appts: list) -> dict:
+    """response key -> sorted list of that family's appointments (dates) on or
+    after the day they filled out the form. Matched by email, phone, or the
+    player's name."""
+    from collections import defaultdict
+    from digest_agent import interest as I
+    by_email, by_phone, by_name = defaultdict(list), defaultdict(list), defaultdict(list)
+    for a in appts:
+        when = appt_datetime(a)
+        if not when:
+            continue
+        item = (when, (a.get("type") or "").strip())
+        if a.get("email"):
+            by_email[a["email"].strip().lower()].append(item)
+        ph = I.phone_digits(a.get("phone"))
+        if ph:
+            by_phone[ph].append(item)
+        nm = f'{a.get("firstName", "")} {a.get("lastName", "")}'
+        from digest_agent import sheet as S
+        if S.norm_name(nm):
+            by_name[S.norm_name(nm)].append(item)
+    from digest_agent import sheet as S
+    out = {}
+    for r in responses:
+        found = set(by_email.get(r["email"].strip().lower(), []) if r["email"] else [])
+        found |= set(by_phone.get(I.phone_digits(r["phone"]), []) if I.phone_digits(r["phone"]) else [])
+        found |= set(by_name.get(S.norm_name(r["player"]), []))
+        since = (r["submitted"].date() if r["submitted"] else date.min) - timedelta(days=1)
+        out[r["key"]] = sorted(x for x in found if x[0].date() >= since)
+    return out
+
+
+def interest_person(r: dict, extra: Optional[dict] = None) -> dict:
+    """What the agent needs to write a personal text to the parent."""
+    today = date.today()
+    p = {
+        "id": r["key"], "player": r["player"], "parent": r["parent"], "phone": r["phone"],
+        "email": r["email"], "birth_year": r["birth_year"], "club": r["club"], "team": r["team"],
+        "positions": r["positions"], "biggest_limitation": r["limitation"],
+        "training_interest": r["training_type"],
+        "availability": {d: v for d, v in r["availability"].items() if v},
+        "ideal_time": r["ideal_time"], "goals": r["goals"], "anything_else": r["anything_else"],
+        "submitted": r["submitted"].date().isoformat() if r["submitted"] else "",
+        "days_since_submitted": (today - r["submitted"].date()).days if r["submitted"] else None,
+    }
+    p.update(extra or {})
+    return p
+
+
+def build_interest_report(responses: list, bookings: dict, track: dict, r: dict, dnc: list) -> dict:
+    from digest_agent import sheet as S
+    today = date.today()
+    new, follow, waiting, scheduled = [], [], [], []
+    for x in responses:
+        if any(S.names_match(d["player"], x["player"]) for d in dnc):
+            continue
+        booked = bookings.get(x["key"], [])
+        t = track.get(x["key"], {})
+        if x["scheduled"] or booked:
+            scheduled.append(x)
+            continue
+        if not x["contacted"]:
+            new.append(interest_person(x))
+            continue
+        if x["follow_up"]:
+            continue                                   # followed up, still not booked: done
+        contacted_on = t.get("contacted_on") or (x["submitted"].date().isoformat() if x["submitted"] else "")
+        days = (today - date.fromisoformat(contacted_on)).days if contacted_on else 999
+        if days >= r["follow_up_days"]:
+            follow.append(interest_person(x, {"contacted_on": contacted_on, "days_since_contacted": days}))
+        else:
+            waiting.append(x)
+    new.sort(key=lambda p: p["submitted"], reverse=True)
+    follow.sort(key=lambda p: -p["days_since_contacted"])
+    total = len(responses)
+    return {
+        "new_signups": new[:r["limit_interest_new"]],
+        "follow_ups": follow[:r["limit_interest_followup"]],
+        "summary": {
+            "total_signups": total,
+            "not_contacted_yet": len(new),
+            "contacted_waiting": len(waiting),
+            "follow_ups_due": len(follow),
+            "scheduled": len(scheduled),
+            "scheduled_percent": round(100 * len(scheduled) / total) if total else 0,
+            "follow_up_days": r["follow_up_days"],
+        },
+    }
+
+
+def get_interest_signups(status: str = "actionable") -> dict:
+    """Families who filled out the New Player Interest Form, and where each
+    one stands. Use for the interest form email and for questions like "who
+    filled out the form but isn't scheduled yet?".
+
+    Args:
+        status: "actionable" (new sign-ups to contact + follow-ups due),
+            "new", "follow_up", "scheduled", "waiting" (contacted, follow-up
+            not due yet), or "all".
+
+    Returns:
+        new_signups / follow_ups: people with id, player, parent, phone, and
+        everything they wrote on the form (goals, biggest_limitation,
+        training_interest, availability, ideal_time, club, team...).
+        summary: counts for the season. Or {"error": ...}.
+    """
+    from digest_agent import interest as I
+    try:
+        _ws, _cols, responses = I.load_responses()
+        appts = load_appointments()
+    except Exception as e:
+        return friendly_error(e)
+    r, dnc, _h, _m, _note = load_rules()
+    track = {}
+    if os.getenv("SHEET_ID"):
+        try:
+            from digest_agent import sheet as S
+            track = I.tracking(S.open_sheet())
+        except Exception:
+            pass
+    bookings = match_bookings(responses, appts)
+    rep = build_interest_report(responses, bookings, track, r, dnc)
+    s = status.strip().lower()
+    if s in ("scheduled", "waiting", "all"):
+        groups = {"scheduled": [], "waiting": [], "all": []}
+        for x in responses:
+            booked = bookings.get(x["key"], [])
+            info = interest_person(x, {"contacted": x["contacted"], "scheduled": x["scheduled"] or bool(booked),
+                                       "first_session": booked[0][0].date().isoformat() if booked else ""})
+            groups["all"].append(info)
+            if x["scheduled"] or booked:
+                groups["scheduled"].append(info)
+            elif x["contacted"] and not x["follow_up"]:
+                groups["waiting"].append(info)
+        return {"people": groups[s], "summary": rep["summary"]}
+    if s == "new":
+        return {"new_signups": rep["new_signups"], "summary": rep["summary"]}
+    if s == "follow_up":
+        return {"follow_ups": rep["follow_ups"], "summary": rep["summary"]}
+    return rep
+
+
+def mark_interest(player: str, box: str) -> dict:
+    """Ticks a box on the New Player Interest Form for one family, when the
+    owner says so (e.g. "I texted the Lopez family" -> contacted).
+
+    Args:
+        player: The player's name as on the form.
+        box: One of "contacted", "follow_up", "scheduled", "client_list",
+            "second_session".
+    """
+    from digest_agent import interest as I
+    try:
+        ws, cols, responses = I.load_responses()
+    except Exception as e:
+        return {"error": str(e)}
+    hits = I.find(responses, name=player)
+    if not hits:
+        return {"error": f"No one named '{player}' on the interest form."}
+    if len(hits) > 1:
+        return {"matches": [h["player"] for h in hits]}
+    return I.set_flag(ws, cols, hits[0], box.strip().lower().replace(" ", "_").rstrip("?"),
+                      by="agent (owner request)")
+
+
+# ---------------------------------------------------------------------------
 # MESSAGE RULES TOOLS
 # ---------------------------------------------------------------------------
 def add_message_rule(rule: str, applies_to: str = "all", until: str = "") -> dict:
@@ -771,7 +939,8 @@ def update_setting(setting: str, value: str) -> dict:
             limit_first_camp, limit_camp, group_keyword, group_min_weeks,
             group_window_weeks, filler_lookback_days,
             limit_fillers_per_group, limit_groups, limit_new_to_group,
-            play_up_years, rating_tolerance.
+            play_up_years, rating_tolerance, follow_up_days,
+            limit_interest_new, limit_interest_followup.
         value: The new value (a number, except sign_off, email_title,
             camp_keyword, camp_offer and group_keyword, which are text).
     """
@@ -915,13 +1084,53 @@ root_agent = Agent(
     name="digest_agent",
     model="gemini-3.5-flash-lite",
     instruction=(
-        "You are the assistant to a soccer trainer who runs a small training "
-        "business. You draft text messages he sends personally from his own "
-        "phone. He dislikes anything that feels automated, so every text must "
-        "sound like he typed it himself: short, warm, casual, first name only, "
-        "one specific detail, no emojis, no prices, no marketing language, no "
-        "guilt-tripping, never invent details that are not in the data, and "
-        "under 300 characters.\n\n"
+        "You are the assistant to Coach Nick, who runs Next Phase Soccer Training, "
+        "a youth soccer training business. You draft text messages he sends "
+        "personally from his own phone, usually to the player's PARENT. He "
+        "dislikes anything that feels automated, so every text must sound like he "
+        "typed it himself.\n\n"
+        "HIS VOICE (match it closely):\n"
+        "- Opens with 'Hi <parent first name>!' or 'Hey <name>,'. On Sundays and "
+        "Mondays he often adds 'hope you all had a great weekend!'.\n"
+        "- Core phrases: 'Just wanted to check in and see if <player> is "
+        "available...', 'Please let me know if <player> is available and "
+        "interested in training.', 'We'd be happy to have him/her.', 'Please let "
+        "me know, thanks!'.\n"
+        "- Friendly, polite, a little enthusiastic; short paragraphs; at most one "
+        "emoji, usually none (he sometimes uses 🙌).\n"
+        "- Longer messages (first contact, after a first session) can sign off "
+        "'Thanks,\\n– Coach Nick Potts'. Quick check-ins end with 'Thanks!'.\n"
+        "- He prefers 1:2 and small group training over 1:1 (better value for "
+        "families, players compete and learn together); suggest those when they fit.\n"
+        "- Examples of his texts (names replaced):\n"
+        "  'Hi <parent>, hope you all have had a great weekend! I just wanted to let "
+        "you know that I'll be having the advanced 2015 boys group session tomorrow "
+        "at 12:15pm. Please let me know if <player> is available then and interested "
+        "in training. We'd be happy to have him. Thanks!'\n"
+        "  'Hey <parent>, hope you had a great weekend! Just wanted to check in and "
+        "see if <player> is available tomorrow to do a 1:2 session with myself and "
+        "<other player> at 11am. Please let me know, thanks!'\n"
+        "  'Hi <parent>! Just wanted to check in and see how <player> is doing with "
+        "soccer lately. You mentioned how she wanted to be more consistent & "
+        "confident, play more game time, learn to beat a player 1:1, and improve her "
+        "footwork. I'd be more than happy to help her with all of that. Please let "
+        "me know if you're still interested in training and development for your "
+        "daughter, and we could discuss options and find a day/time to get her "
+        "started. Thanks!'\n"
+        "RULES: no prices, no guilt-tripping, never invent details (times, places, "
+        "teammates) that are not in the data. Keep quick texts under 300 "
+        "characters; first-contact messages to new families can be longer "
+        "(up to about 600).\n\n"
+        "INTEREST FORM: get_interest_signups returns families who filled out the "
+        "New Player Interest Form. Text the PARENT by first name.\n"
+        "- new_signups (never contacted): thank them for filling out the form, "
+        "reflect back 1-2 specific things they wrote (goals, biggest_limitation, "
+        "training_interest), say you'd be happy to help, and suggest a next step "
+        "that fits their availability or ideal_time (small group or 1:2 if their "
+        "interest allows). Ask them to let you know. Sign 'Thanks,\\n– Coach Nick Potts'.\n"
+        "- follow_ups (contacted, never booked): like his check-in example above: "
+        "how is <player> doing with soccer lately, mention what they wanted to work "
+        "on, still interested, happy to find a day/time.\n\n"
         "WIN-BACK DIGEST: call get_win_back_list. Write a text for every person, "
         "matched to their section:\n"
         "- weekly_regulars: they train most weeks but have nothing booked for "
@@ -982,7 +1191,9 @@ root_agent = Agent(
         "future); bring someone back -> remove_from_do_not_contact; change how the "
         "email works -> update_setting (check show_settings if unsure); change the "
         "wording, tone, greetings or what texts mention -> add_message_rule (or "
-        "remove_message_rule to stop one; show_message_rules to list them); change a "
+        "remove_message_rule to stop one; show_message_rules to list them); "
+        "'I contacted / followed up with / scheduled <player>' about an interest "
+        "form family -> mark_interest; change a "
         "player's details or notes -> update_player; questions -> answer them with "
         "find_player, show_settings or show_do_not_contact. Never change anything "
         "the owner did not ask for. If something needs a feature you do not have, "
@@ -1006,5 +1217,6 @@ root_agent = Agent(
            find_player, update_player, add_to_do_not_contact,
            remove_from_do_not_contact, show_do_not_contact, show_settings,
            update_setting, add_message_rule, remove_message_rule,
-           show_message_rules, get_group_suggestions],
+           show_message_rules, get_group_suggestions, get_interest_signups,
+           mark_interest],
 )

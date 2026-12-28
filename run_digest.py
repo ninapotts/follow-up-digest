@@ -1,6 +1,7 @@
 """Runs the digest agent once and emails the result.
 
     python run_digest.py winback    -> "Who to text today" email (daily, 6:45am)
+    python run_digest.py interest   -> "New player interest form updates" email (daily)
     python run_digest.py preview    -> same email, but nobody is recorded in the
                                        Contact Log and replies are left alone (for testing)
     python run_digest.py replies    -> handle new email replies and confirm (hourly)
@@ -97,6 +98,7 @@ HELP_ITEMS = [
     ("Change the wording", "On Mondays, start with 'Hope you had a good weekend'"),
     ("Mention something", "Mention winter camp Dec 22–24 until Dec 21"),
     ("Stop a wording rule", "Stop mentioning winter camp"),
+    ("Interest form", "I contacted the Lopez family / Who filled out the form but isn't scheduled?"),
     ("Ask a question", "What level is Jake Miller? / Who's on the do-not-contact list?"),
 ]
 
@@ -178,8 +180,8 @@ def sms_link(phone: str, message: str) -> str:
 # ---------------------------------------------------------------------------
 # 3. Build the emails
 # ---------------------------------------------------------------------------
-def card(name: str, details: str, phone: str, draft: str) -> str:
-    first = html.escape(name.split(" ")[0]) if name else "them"
+def card(name: str, details: str, phone: str, draft: str, extra: str = "", text_name: str = "") -> str:
+    first = html.escape((text_name or name).split(" ")[0]) if (text_name or name) else "them"
     button = (
         f'<a href="{sms_link(phone, draft)}" style="display:inline-block;margin-top:10px;'
         f'background:#1a73e8;color:#fff;text-decoration:none;padding:10px 16px;'
@@ -192,9 +194,8 @@ def card(name: str, details: str, phone: str, draft: str) -> str:
       <div style="font-size:17px;font-weight:bold;">{html.escape(name)}</div>
       <div style="color:#666;font-size:14px;margin:4px 0 10px;">
         {details}<br>{pretty_phone(phone)}</div>
-      <div style="background:#f5f5f5;border-radius:8px;padding:10px;font-size:15px;">
-        {html.escape(draft)}</div>
-      {button}
+      <div style="background:#f5f5f5;border-radius:8px;padding:10px;font-size:15px;white-space:pre-wrap;">{html.escape(draft)}</div>
+      {button}{extra}
     </div>"""
 
 
@@ -385,6 +386,119 @@ def log_sent(data: dict) -> None:
         print(f"Could not update the Contact Log: {e or type(e).__name__}")
 
 
+# ---------------------------------------------------------------------------
+# New Player Interest Form email
+# ---------------------------------------------------------------------------
+INTEREST_PROMPT = (
+    "Build today's New Player Interest Form drafts. Call get_interest_signups "
+    "with status 'actionable'. Write one text to the parent for every person in "
+    "new_signups and follow_ups. " + JSON_RULES
+)
+
+
+def mark_link(key: str, field: str) -> str:
+    from digest_agent import interest as I
+    base = os.getenv("CHAT_BASE_URL", "").rstrip("/")
+    sig = I.sign(key, field)
+    if not (base and sig):
+        return ""
+    return f"{base}/mark?k={quote(key)}&f={field}&s={sig}"
+
+
+def interest_card(p: dict, draft: str, field: str, label: str, details: str) -> str:
+    link = mark_link(p["id"], field)
+    extra = (f'<a href="{link}" style="display:inline-block;margin:10px 0 0 8px;background:#fff;'
+             f'color:#1a73e8;border:1px solid #1a73e8;text-decoration:none;padding:9px 14px;'
+             f'border-radius:8px;font-weight:bold;">✓ {label}</a>') if link else ""
+    return card(p["player"], details, p["phone"], draft, extra=extra, text_name=p.get("parent") or p["player"])
+
+
+def sync_interest_scheduled() -> list:
+    """Ticks 'Scheduled?' for families who booked in Acuity. Returns who."""
+    from digest_agent import interest as I
+    from digest_agent.agent import load_appointments, match_bookings
+    ws, cols, responses = I.load_responses()
+    bookings = match_bookings(responses, load_appointments())
+    master = None
+    if os.getenv("SHEET_ID"):
+        from digest_agent import sheet as S
+        master = S.open_sheet()
+    newly = []
+    for r in responses:
+        booked = bookings.get(r["key"], [])
+        if booked and not r["scheduled"] and "scheduled" in cols:
+            I.set_flag(ws, cols, r, "scheduled", by="agent (booked in Acuity)", master_sh=master)
+            first = booked[0][0]
+            if master:
+                I.track(master, r, "scheduled", first_session=first.date().isoformat())
+            newly.append({"player": r["player"], "parent": r["parent"],
+                          "first_session": first.strftime("%a %b %d, %I:%M %p").replace(" 0", " "),
+                          "session_type": booked[0][1]})
+    return newly
+
+
+def build_interest_email(rep: dict, drafts: dict, newly: list):
+    from html import escape
+    sm = rep["summary"]
+    today = date.today().strftime("%A, %B %d")
+    stats = (f'<div style="display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 4px;">' + "".join(
+        f'<div style="flex:1;min-width:90px;background:#f3f6ff;border-radius:8px;padding:8px 10px;">'
+        f'<div style="font-size:20px;font-weight:bold;">{v}</div><div style="color:#555;font-size:12px;">{k}</div></div>'
+        for k, v in [("sign-ups", sm["total_signups"]), ("to contact", sm["not_contacted_yet"]),
+                     ("waiting to hear back", sm["contacted_waiting"]), ("follow-ups due", sm["follow_ups_due"]),
+                     ("scheduled", f'{sm["scheduled"]} ({sm["scheduled_percent"]}%)')]) + "</div>")
+    parts = [stats]
+    if newly:
+        parts.append('<h3 style="margin:22px 0 2px;">✅ Newly scheduled</h3>'
+                     '<div style="color:#666;font-size:14px;">Booked in Acuity, so I ticked '
+                     '"Scheduled?" on the form for you.</div><ul style="margin:6px 0 0 18px;padding:0;">'
+                     + "".join(f'<li><b>{escape(n["player"])}</b>: {escape(n["session_type"])}, '
+                               f'{escape(n["first_session"])}</li>' for n in newly) + "</ul>")
+    if rep["new_signups"]:
+        parts.append(f'<h3 style="margin:22px 0 2px;">🆕 New sign-ups to contact ({len(rep["new_signups"])})</h3>'
+                     '<div style="color:#666;font-size:14px;">Filled out the form, not contacted yet. '
+                     'Text the parent, then tap "Mark contacted".</div>')
+        for p in rep["new_signups"]:
+            bits = [f'Parent: {escape(p["parent"])}' if p["parent"] else "",
+                    f'born {escape(p["birth_year"])}' if p["birth_year"] else "",
+                    escape(p["team"] or p["club"]),
+                    ("signed up today" if p["days_since_submitted"] == 0 else
+                     f'signed up {p["days_since_submitted"]} day{"s" if p["days_since_submitted"] != 1 else ""} ago')
+                    if p["days_since_submitted"] is not None else ""]
+            details = " · ".join(b for b in bits if b)
+            if p["goals"]:
+                details += f'<br><i>Goals: {escape(p["goals"][:140])}</i>'
+            parts.append(interest_card(p, drafts.get(p["id"], ""), "contacted", "Mark contacted", details))
+    if rep["follow_ups"]:
+        parts.append(f'<h3 style="margin:22px 0 2px;">⏰ Time to follow up ({len(rep["follow_ups"])})</h3>'
+                     f'<div style="color:#666;font-size:14px;">Contacted {sm["follow_up_days"]}+ days ago and '
+                     'not booked yet. Text again, then tap "Mark followed up".</div>')
+        for p in rep["follow_ups"]:
+            details = (f'Parent: {escape(p["parent"])} · contacted {p["days_since_contacted"]} days ago'
+                       if p["parent"] else f'contacted {p["days_since_contacted"]} days ago')
+            parts.append(interest_card(p, drafts.get(p["id"], ""), "follow_up", "Mark followed up", details))
+    if not (newly or rep["new_signups"] or rep["follow_ups"]):
+        parts.append("<p>Nothing new today. Everyone is contacted or waiting to hear back.</p>")
+    count = len(rep["new_signups"]) + len(rep["follow_ups"])
+    subject = f"New player interest form updates: {count} to text" + (f", {len(newly)} newly scheduled" if newly else "")
+    return subject, page("New player interest form updates", today, "".join(parts), "", help_footer())
+
+
+def run_interest_email(preview: bool = False) -> None:
+    from digest_agent.agent import get_interest_signups
+    newly = [] if preview else sync_interest_scheduled()
+    rep = get_interest_signups("actionable")
+    if "error" in rep:
+        sys.exit(f"Interest form problem: {rep['error']}")
+    people = rep["new_signups"] + rep["follow_ups"]
+    drafts = parse_drafts(asyncio.run(run_agent(INTEREST_PROMPT))) if people else {}
+    subject, body = build_interest_email(rep, drafts, newly)
+    if preview:
+        subject = "[PREVIEW] " + subject
+    send_email(subject, body)
+    print(f"Sent '{subject}' to {', '.join(DIGEST_TO)}")
+
+
 def confirm_replies() -> None:
     """Hourly: handle new replies and email a short confirmation."""
     handled = process_replies()
@@ -401,11 +515,13 @@ def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "winback"
     if mode == "replies":
         return confirm_replies()
+    if mode in ("interest", "interest-preview"):
+        return run_interest_email(preview=mode == "interest-preview")
     preview = mode == "preview"
     if preview:
         mode = "winback"
     if mode not in PROMPTS:
-        sys.exit("Usage: python run_digest.py [winback|replies|sessions]")
+        sys.exit("Usage: python run_digest.py [winback|preview|interest|interest-preview|replies|sessions]")
 
     # 1. Act on the owner's replies first, so today's email follows them.
     handled = process_replies() if mode == "winback" and not preview else []

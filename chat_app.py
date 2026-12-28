@@ -80,6 +80,67 @@ async def whoami(authorization: str = Header(default="")):
     return {"email": signed_in_email(authorization)}
 
 
+# ---------------------------------------------------------------------------
+# "Mark contacted / followed up" buttons from the interest form email.
+# The link is signed (MARK_SECRET), so it can't be forged. Opening the link
+# only shows a confirm button; the box is ticked when that button is pressed
+# (so email link-scanners can't tick boxes by accident).
+# ---------------------------------------------------------------------------
+from html import escape as _esc  # noqa: E402
+
+from fastapi import Form  # noqa: E402
+
+MARK_LABELS = {"contacted": "contacted", "follow_up": "followed up"}
+
+
+def _mark_page(title: str, body: str) -> str:
+    return (f'<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">'
+            f'<title>{_esc(title)}</title></head><body style="font-family:-apple-system,Helvetica,Arial,'
+            f'sans-serif;max-width:420px;margin:40px auto;padding:0 18px;text-align:center;">{body}</body></html>')
+
+
+def _find_response(k: str):
+    from digest_agent import interest as I
+    ws, cols, responses = I.load_responses()
+    hits = I.find(responses, key=k)
+    return ws, cols, (hits[0] if hits else None)
+
+
+@app.get("/mark", response_class=HTMLResponse)
+async def mark_confirm(k: str, f: str, s: str):
+    from digest_agent import interest as I
+    if f not in MARK_LABELS or not I.check_signature(k, f, s):
+        return HTMLResponse(_mark_page("Link not valid", "<h2>This link isn't valid.</h2>"), status_code=403)
+    _ws, _cols, r = _find_response(k)
+    if not r:
+        return HTMLResponse(_mark_page("Not found", "<h2>Couldn't find that sign-up on the form.</h2>"), 404)
+    if r[f]:
+        return _mark_page("Already done", f"<h2>✓ {_esc(r['player'])} is already marked {MARK_LABELS[f]}.</h2>")
+    return _mark_page("Confirm", f"""
+      <h2>Mark {_esc(r['player'])} as {MARK_LABELS[f]}?</h2>
+      <form method="post" action="/mark">
+        <input type="hidden" name="k" value="{_esc(k)}"><input type="hidden" name="f" value="{_esc(f)}">
+        <input type="hidden" name="s" value="{_esc(s)}">
+        <button style="font-size:18px;padding:14px 26px;border:0;border-radius:10px;background:#1a73e8;
+                color:#fff;font-weight:600;">✓ Yes, mark {MARK_LABELS[f]}</button>
+      </form>""")
+
+
+@app.post("/mark", response_class=HTMLResponse)
+async def mark_do(k: str = Form(...), f: str = Form(...), s: str = Form(...)):
+    from digest_agent import interest as I
+    if f not in MARK_LABELS or not I.check_signature(k, f, s):
+        return HTMLResponse(_mark_page("Link not valid", "<h2>This link isn't valid.</h2>"), status_code=403)
+    ws, cols, r = _find_response(k)
+    if not r:
+        return HTMLResponse(_mark_page("Not found", "<h2>Couldn't find that sign-up on the form.</h2>"), 404)
+    result = I.set_flag(ws, cols, r, f, by="Nick (email button)")
+    if "error" in result:
+        return _mark_page("Problem", f"<h2>{_esc(result['error'])}</h2>")
+    return _mark_page("Done", f"<h2>✓ Marked {_esc(r['player'])} as {MARK_LABELS[f]}.</h2>"
+                              f"<p style='color:#666'>The box is ticked on the interest form. You can close this page.</p>")
+
+
 @app.get("/", response_class=HTMLResponse)
 async def page():
     return PAGE.replace("__CLIENT_ID__", CLIENT_ID)

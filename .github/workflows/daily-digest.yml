@@ -27,6 +27,9 @@ jobs:
       SHEET_ID: ${{ secrets.SHEET_ID }}
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
       OWNER_EMAILS: ${{ secrets.OWNER_EMAILS }}
+      INTEREST_SHEET_ID: ${{ secrets.INTEREST_SHEET_ID }}
+      MARK_SECRET: ${{ secrets.MARK_SECRET }}
+      CHAT_BASE_URL: ${{ secrets.CHAT_BASE_URL }}
     steps:
       - uses: actions/checkout@v4
 
@@ -44,3 +47,7 @@ jobs:
       - name: Win-back email
         if: always()   # still send the email even if the Sheet update failed
         run: python run_digest.py winback
+
+      - name: Interest form email
+        if: always()   # still send this one even if an earlier step failed
+        run: python run_digest.py interest
