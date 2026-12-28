@@ -94,9 +94,13 @@ def load_clients() -> dict:
             "phone": (appt.get("phone") or "").strip(),
             "past": [],
             "upcoming": [],
+            "past_times": [],
         })
+        kind = (appt.get("type") or "").strip()
         bucket = "upcoming" if when.date() > today else "past"
-        c[bucket].append((when.date(), (appt.get("type") or "").strip()))
+        c[bucket].append((when.date(), kind))
+        if bucket == "past":
+            c["past_times"].append((when, kind))
     return clients
 
 
@@ -134,21 +138,35 @@ def load_rules():
     return rules, dnc, history, msg_rules, note
 
 
+SECTION_ORDER = ["weekly_regulars", "regulars_slipping", "first_time_campers",
+                 "recent_campers", "new_players", "been_a_while"]
+SECTION_LIMIT_KEYS = {"weekly_regulars": "limit_weekly", "regulars_slipping": "limit_regulars",
+                      "first_time_campers": "limit_first_camp", "recent_campers": "limit_camp",
+                      "new_players": "limit_new", "been_a_while": "limit_while"}
+
+
 def get_win_back_list() -> dict:
-    """Finds players to reach out to, already sorted into three priority
-    sections, using the owner's settings from the Sheet. Nobody with an
-    upcoming booking, nobody on the Do Not Contact list, nobody contacted
-    recently (cooldown), and nobody gone too long is ever included.
+    """Finds players to reach out to, sorted into priority sections using the
+    owner's settings from the Sheet. Each person appears in one section only.
+    Nobody on the Do Not Contact list, and nobody contacted too recently, is
+    ever included.
 
     Returns:
-        A dict with three lists, in priority order:
+        A dict with these lists, in priority order:
+        - "weekly_regulars": train most weeks, but nothing booked for the
+          coming week. Has "usual_slot" (e.g. "Tuesday 5:00 PM").
         - "regulars_slipping": regulars who stopped booking.
-        - "new_players": came once or twice and haven't booked again.
+        - "first_time_campers": their first time with him was a recent camp,
+          nothing booked since. Offer rules.camp_offer as the next step.
+        - "recent_campers": existing players who were at a recent camp,
+          nothing booked since.
+        - "new_players": came once or twice, never rebooked.
         - "been_a_while": gone a long time, but not too long.
         Each person has id, name, phone, last_visit, days_since_last_visit,
-        last_session_type and total_past_visits. Also "rules" (the settings
-        used). Or a dict with "error" if Acuity failed.
+        last_session_type and total_past_visits (camp days not counted).
+        Also "rules", "message_rules" and "today". Or {"error": ...}.
     """
+    from collections import Counter
     from digest_agent import sheet as S
     try:
         clients = load_clients()
@@ -156,46 +174,91 @@ def get_win_back_list() -> dict:
         return friendly_error(e)
     r, dnc, history, msg_rules, note = load_rules()
     today = date.today()
+    camp_words = [w.strip().lower() for w in str(r["camp_keyword"]).split(",") if w.strip()]
 
-    def skipped(name: str, phone: str, last_visit: date) -> bool:
-        if any(S.names_match(d["player"], name) for d in dnc):
-            return True
+    def is_camp(kind: str) -> bool:
+        return any(w in kind.lower() for w in camp_words)
+
+    def contacts(name: str, phone: str) -> list:
         ph = S.norm_phone(phone)
-        mine = [h for h in history
-                if (ph and h["phone"] == ph) or S.names_match(h["player"], name)]
-        cutoff = (today - timedelta(days=r["cooldown_days"])).isoformat()
-        if any(h["date"] >= cutoff for h in mine):
-            return True                              # contacted recently
-        since_visit = [h for h in mine if h["date"] > last_visit.isoformat()]
-        return len(since_visit) >= r["max_reminders"]  # reminded enough already
+        return [h for h in history if (ph and h["phone"] == ph) or S.names_match(h["player"], name)]
 
-    sections = {"regulars_slipping": [], "new_players": [], "been_a_while": []}
+    def on_dnc(name: str) -> bool:
+        return any(S.names_match(d["player"], name) for d in dnc)
+
+    def cooled_down(mine: list, days: int) -> bool:
+        cutoff = (today - timedelta(days=days)).isoformat()
+        return not any(h["date"] >= cutoff for h in mine)
+
+    sections = {k: [] for k in SECTION_ORDER}
     for c in clients.values():
-        if c["upcoming"] or not c["past"]:
+        if not c["past"] or on_dnc(c["name"]):
             continue
         last_date, last_type = max(c["past"])
         days = (today - last_date).days
-        visits = len(c["past"])
-        if days > r["max_days_since_last"] or skipped(c["name"], c["phone"], last_date):
-            continue
+        sessions = [(d, k) for d, k in c["past"] if not is_camp(k)]       # camp days excluded
+        camp_days = [d for d, k in c["past"] if is_camp(k)]
+        visits = len(sessions)
+        mine = contacts(c["name"], c["phone"])
         person = {
             "id": c["id"], "name": c["name"], "phone": c["phone"],
             "last_visit": last_date.isoformat(), "days_since_last_visit": days,
             "last_session_type": last_type, "total_past_visits": visits,
         }
+
+        # 1. Weekly regulars with nothing booked in the coming days
+        window_start = today - timedelta(weeks=r["weekly_window_weeks"])
+        weeks_with_session = {(today - d).days // 7 for d, _ in sessions if d > window_start}
+        if len(weeks_with_session) >= r["weekly_min_weeks"]:
+            soon = today + timedelta(days=r["book_ahead_days"])
+            if not any(d <= soon for d, _ in c["upcoming"]):
+                if cooled_down(mine, r["weekly_cooldown_days"]):
+                    recent = [(t, k) for t, k in c["past_times"]
+                              if not is_camp(k) and t.date() > window_start]
+                    slot = Counter((t.strftime("%A"), t.strftime("%I:%M %p").lstrip("0"))
+                                   for t, _ in recent).most_common(1)
+                    usual_type = Counter(k for _, k in recent).most_common(1)
+                    person["usual_slot"] = f"{slot[0][0][0]} {slot[0][0][1]}" if slot else ""
+                    person["usual_session_type"] = usual_type[0][0] if usual_type else last_type
+                    person["weeks_trained_recently"] = len(weeks_with_session)
+                    sections["weekly_regulars"].append(person)
+            continue                       # weekly regulars never fall into the other sections
+
+        # Everyone below has nothing booked at all, and respects the cooldown
+        if c["upcoming"] or days > r["max_days_since_last"]:
+            continue
+        if not cooled_down(mine, r["cooldown_days"]):
+            continue
+        if len([h for h in mine if h["date"] > last_date.isoformat()]) >= r["max_reminders"]:
+            continue
+
+        # 2-3. Campers: camp in the last camp_days, nothing after it
+        if camp_days and (today - max(camp_days)).days <= r["camp_days"] and last_date == max(camp_days):
+            earlier = [d for d, _ in sessions if d < min(camp_days)]
+            person["camp_type"] = next(k for d, k in sorted(c["past"], reverse=True) if is_camp(k))
+            if not sessions:
+                sections["first_time_campers"].append(person)
+            elif earlier:
+                sections["recent_campers"].append(person)
+            continue
+
+        # 4-6. The rest
         if days > r["regular_max_days"]:
             sections["been_a_while"].append(person)
         elif visits >= r["regular_min_visits"] and days >= r["regular_min_days"]:
             sections["regulars_slipping"].append(person)
-        elif visits < r["regular_min_visits"] and r["new_min_days"] <= days <= r["new_max_days"]:
+        elif 1 <= visits < r["regular_min_visits"] and r["new_min_days"] <= days <= r["new_max_days"]:
             sections["new_players"].append(person)
 
-    sections["regulars_slipping"].sort(key=lambda p: (-p["total_past_visits"], p["days_since_last_visit"]))
-    sections["new_players"].sort(key=lambda p: p["days_since_last_visit"])
-    sections["been_a_while"].sort(key=lambda p: (-p["total_past_visits"], p["days_since_last_visit"]))
-    limits = {"regulars_slipping": r["limit_regulars"], "new_players": r["limit_new"],
-              "been_a_while": r["limit_while"]}
-    out = {name: people[:limits[name]] for name, people in sections.items()}
+    sort_keys = {
+        "weekly_regulars": lambda p: (-p["weeks_trained_recently"], -p["total_past_visits"]),
+        "regulars_slipping": lambda p: (-p["total_past_visits"], p["days_since_last_visit"]),
+        "first_time_campers": lambda p: p["days_since_last_visit"],
+        "recent_campers": lambda p: (-p["total_past_visits"], p["days_since_last_visit"]),
+        "new_players": lambda p: p["days_since_last_visit"],
+        "been_a_while": lambda p: (-p["total_past_visits"], p["days_since_last_visit"]),
+    }
+    out = {k: sorted(sections[k], key=sort_keys[k])[:r[SECTION_LIMIT_KEYS[k]]] for k in SECTION_ORDER}
     out["rules"] = r
     out["message_rules"] = msg_rules
     out["today"] = today.strftime("%A")
@@ -216,7 +279,8 @@ def add_message_rule(rule: str, applies_to: str = "all", until: str = "") -> dic
             a good weekend'", "Never say 'miss you'", "Mention winter camp
             Dec 22-24".
         applies_to: "all", a weekday ("monday" ... "sunday"), or a section
-            ("regulars_slipping", "new_players", "been_a_while").
+            ("weekly_regulars", "regulars_slipping", "first_time_campers",
+            "recent_campers", "new_players", "been_a_while").
         until: Optional last date "YYYY-MM-DD" (e.g. for a camp that ends).
     """
     from digest_agent import sheet as S
@@ -315,8 +379,12 @@ def update_setting(setting: str, value: str) -> dict:
         setting: One of: regular_min_visits, regular_min_days,
             regular_max_days, new_min_days, new_max_days,
             max_days_since_last, limit_regulars, limit_new, limit_while,
-            cooldown_days, max_reminders, sign_off.
-        value: The new value (a number for everything except sign_off).
+            cooldown_days, max_reminders, sign_off, email_title, weekly_min_weeks,
+            weekly_window_weeks, book_ahead_days, weekly_cooldown_days,
+            limit_weekly, camp_keyword, camp_days, camp_offer,
+            limit_first_camp, limit_camp.
+        value: The new value (a number, except sign_off, email_title,
+            camp_keyword and camp_offer, which are text).
     """
     from digest_agent import sheet as S
     try:
@@ -467,13 +535,27 @@ root_agent = Agent(
         "under 300 characters.\n\n"
         "WIN-BACK DIGEST: call get_win_back_list. Write a text for every person, "
         "matched to their section:\n"
+        "- weekly_regulars: they train most weeks but have nothing booked for "
+        "the coming week. Friendly heads-up, e.g. 'just letting you know we have "
+        "<usual_session_type> <usual_slot day/time> next week, want me to lock "
+        "you in?'. Use usual_slot and usual_session_type. Never imply they "
+        "missed anything.\n"
         "- regulars_slipping: they are regulars; casual, like a coach who "
         "noticed they have not been around; invite them back to training.\n"
-        "- new_players: they only came once or twice; ask how they felt about "
-        "their session and invite them to book the next one.\n"
+        "- first_time_campers: thank them for coming to camp (camp_type), and "
+        "suggest rules.camp_offer as the next step to keep improving.\n"
+        "- recent_campers: great seeing them at camp; keep the momentum going "
+        "and invite them back to regular sessions.\n"
+        "- new_players: they came once or twice and never rebooked; ask how "
+        "they felt about it and invite them to book the next one.\n"
         "- been_a_while: low pressure and friendly; let them know he would love "
         "to have them back whenever they are ready.\n"
-        "Mention their last session type only if it sounds natural.\n\n"
+        "Mention their last session type only if it sounds natural.\n"
+        "Session and camp names in the data are long (e.g. 'Thanksgiving Training "
+        "Camp (2018-2015s)', '1:2 Training with Coach Juan', 'Small-Group "
+        "Training'). Say them the way a coach would in a text: 'Thanksgiving camp', "
+        "'your 1:2 with Coach Juan', 'small group'. Never paste birth-year ranges "
+        "or the full official name.\n\n"
         "SESSION REMINDERS: call get_upcoming_sessions (days_ahead=1 unless "
         "told otherwise). Write a short reminder for each session with the "
         "first name, the day (tomorrow or today), the time and the session "
@@ -489,8 +571,8 @@ root_agent = Agent(
         "MESSAGE RULES: get_win_back_list returns message_rules, the owner's own "
         "rules for wording. Follow every one exactly. A rule whose applies_to is "
         "'all' or today's weekday applies to every text; a rule for a section "
-        "(regulars_slipping, new_players, been_a_while) applies only to texts in "
-        "that section. The owner's rules win over the general style above.\n\n"
+        "(weekly_regulars, regulars_slipping, first_time_campers, recent_campers, "
+        "new_players, been_a_while) applies only to texts in that section. The owner's rules win over the general style above.\n\n"
         "SIGN-OFF: get_win_back_list returns rules.sign_off; if it is not blank, "
         "end every text with it.\n\n"
         "OWNER REPLIES: when given a reply the owner wrote to the daily email, do "

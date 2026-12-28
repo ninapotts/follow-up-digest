@@ -217,6 +217,19 @@ SETTINGS = {
     "cooldown_days": (21, "Days before the same person can appear in the email again"),
     "max_reminders": (2, "Stop suggesting someone after this many reminders with no booking"),
     "sign_off": ("", "Optional sign-off for texts, e.g. '- Coach Nick' (blank = none)"),
+    "email_title": ("Who to text today", "Title and subject line of the daily email"),
+    # Weekly regulars: keep them booked every week
+    "weekly_min_weeks": (3, "Weeks with a session (out of weekly_window_weeks) to count as a weekly regular"),
+    "weekly_window_weeks": (4, "How many recent weeks to look at for weekly regulars"),
+    "book_ahead_days": (7, "Flag weekly regulars with nothing booked in this many days"),
+    "weekly_cooldown_days": (6, "Days before the same weekly regular can be flagged again"),
+    "limit_weekly": (8, "Max people in 'Weekly regulars not booked'"),
+    # Camps
+    "camp_keyword": ("camp", "Appointment types containing this word count as camps (comma-separate several)"),
+    "camp_days": (30, "Follow up with campers from camps in the last this-many days"),
+    "camp_offer": ("small group training", "What to offer first-time campers as their next step"),
+    "limit_first_camp": (5, "Max people in 'First-time campers'"),
+    "limit_camp": (5, "Max people in 'Recent camp players'"),
 }
 
 
@@ -235,9 +248,16 @@ def settings_ws(sh):
 
 
 def get_settings(sh) -> dict:
-    """Defaults, overridden by whatever is in the Settings tab."""
+    """Defaults, overridden by whatever is in the Settings tab.
+    New settings added in code are appended to the tab automatically."""
     out = {k: v[0] for k, v in SETTINGS.items()}
-    for row in settings_ws(sh).get_all_values()[1:]:
+    ws = settings_ws(sh)
+    rows = ws.get_all_values()
+    present = {r[0].strip() for r in rows[1:] if r}
+    missing = [[k, str(v[0]), v[1]] for k, v in SETTINGS.items() if k not in present]
+    if missing:
+        ws.append_rows(missing, value_input_option="RAW")
+    for row in rows[1:]:
         if len(row) < 2 or row[0].strip() not in SETTINGS:
             continue
         key, raw = row[0].strip(), row[1].strip()
@@ -362,7 +382,8 @@ def rules_ws(sh):
 
 def rules_list(sh, today=None) -> list:
     """Active rules. 'Applies to' can be: all, a weekday (e.g. monday),
-    or a section (regulars_slipping, new_players, been_a_while).
+    or a section (weekly_regulars, regulars_slipping, first_time_campers,
+    recent_campers, new_players, been_a_while).
     Weekday rules only come back on that weekday."""
     today = today or datetime.now().date()
     weekday = WEEKDAYS[today.weekday()]

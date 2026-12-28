@@ -54,9 +54,17 @@ PROMPTS = {
 }
 
 SECTIONS = [
+    ("weekly_regulars", "📅 Weekly regulars not booked",
+     "Trained {weekly_min_weeks}+ of the last {weekly_window_weeks} weeks, "
+     "but nothing booked in the next {book_ahead_days} days."),
     ("regulars_slipping", "🔥 Regulars slipping",
      "Came {regular_min_visits}+ times, but nothing booked in {regular_min_days}–{regular_max_days} days."),
-    ("new_players", "👋 New players",
+    ("first_time_campers", "⛺ First-time campers",
+     "Their first time with you was a camp in the last {camp_days} days. "
+     "Suggesting {camp_offer} as the next step."),
+    ("recent_campers", "🏕️ Recent camp players",
+     "Players from a camp in the last {camp_days} days with nothing booked since."),
+    ("new_players", "👋 One or two sessions, never rebooked",
      "Came once or twice, {new_min_days}–{new_max_days} days ago, and haven't booked again."),
     ("been_a_while", "🕰️ Been a while",
      "Haven't been in for {regular_max_days}–{max_days_since_last} days."),
@@ -78,6 +86,7 @@ HELP_ITEMS = [
     ("Change the timing", "Wait 3 weeks before regulars count as slipping"),
     ("Change the size", "Only show 3 people per section"),
     ("Change the cooldown", "Don't show the same person again for a month"),
+    ("Rename the email", "Call this email 'Daily player check-ins'"),
     ("Sign your texts", "End every text with '- Coach Nick'"),
     ("Change the wording", "On Mondays, start with 'Hope you had a good weekend'"),
     ("Mention something", "Mention winter camp Dec 22–24 until Dec 21"),
@@ -226,10 +235,11 @@ def build_winback(data: dict, drafts: dict, handled: list = None):
     rules = data.get("rules", {})
     total = sum(len(data.get(key, [])) for key, _, _ in SECTIONS)
     today = date.today().strftime("%A, %B %d")
+    email_title = html.escape(str(rules.get("email_title") or "Who to text today"))
     top, footer = changes_box(handled), help_footer()
     if total == 0:
-        return "Win-back: nobody to text today", page(
-            "Players to win back", today, "<p>Nobody needs a follow-up today.</p>", top, footer)
+        return f"{email_title}: nobody today", page(
+            email_title, today, "<p>Everyone's on track. Nobody needs a text today.</p>", top, footer)
 
     parts = []
     for key, title, why in SECTIONS:
@@ -245,13 +255,26 @@ def build_winback(data: dict, drafts: dict, handled: list = None):
             f'<div style="color:#666;font-size:14px;">{html.escape(why)}</div>')
         for p in people:
             n = p["total_past_visits"]
+            if key == "weekly_regulars" and p.get("usual_slot"):
+                details = (f'Usually {html.escape(p["usual_slot"])} · '
+                           f'{html.escape(p.get("usual_session_type", ""))} · '
+                           f'last came {p["days_since_last_visit"]} days ago')
+                parts.append(card(p["name"], details, p["phone"], drafts.get(str(p["id"]), "")))
+                continue
+            if key in ("first_time_campers", "recent_campers") and p.get("camp_type"):
+                extra = ("first time with you" if key == "first_time_campers"
+                         else f'{n} other visit{"s" if n != 1 else ""}')
+                details = (f'{html.escape(p["camp_type"])} · last came '
+                           f'{p["days_since_last_visit"]} days ago · {extra}')
+                parts.append(card(p["name"], details, p["phone"], drafts.get(str(p["id"]), "")))
+                continue
             details = (f'{n} visit{"s" if n != 1 else ""} · last came '
                        f'{p["days_since_last_visit"]} days ago · '
                        f'{html.escape(p["last_session_type"])}')
             parts.append(card(p["name"], details, p["phone"],
                               drafts.get(str(p["id"]), "")))
-    return (f"Win-back: {total} player(s) to text",
-            page("Players to win back", today, "".join(parts), top, footer))
+    return (f"{email_title}: {total} player{'s' if total != 1 else ''}",
+            page(email_title, today, "".join(parts), top, footer))
 
 
 def build_sessions(data: dict, drafts: dict):
