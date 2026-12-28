@@ -265,7 +265,9 @@ def group_section(groups: list, drafts: dict) -> str:
             n = f["times_in_this_group"]
             details = (f'Came to this group {n} time{"s" if n != 1 else ""} · '
                        f'{f["times_in_this_session_type"]} {html.escape(g["session_type"])} total · '
-                       f'last came {date.fromisoformat(f["last_visit"]).strftime("%b %d")}')
+                       f'last came {date.fromisoformat(f["last_visit"]).strftime("%b %d")}'
+                       + (f' · free that day: {html.escape(f["available_that_day"])}'
+                          if f.get("available_that_day") else ""))
             out.append(card(f["name"], details, f["phone"], drafts.get(str(f["id"]), "")))
         if g.get("new_to_group"):
             prof = g.get("profile", {})

@@ -440,14 +440,25 @@ def find_group_openings(appts: list, r: dict, skip_ids: set, skip_person, roster
             phone = (sample.get("phone") or "").strip()
             if skip_person(name, phone):
                 continue
+            # Availability from the master Sheet, if we know it.
+            avail = ""
+            if roster and weekday in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday"):
+                from digest_agent import sheet as S
+                em, ph = (sample.get("email") or "").strip().lower(), S.norm_phone(phone)
+                entry = next((p for p in roster if (em and p["email"] == em) or (ph and p["phone"] == ph)
+                              or S.norm_name(p["name"]) == S.norm_name(name)), None)
+                avail = entry["availability"].get(weekday, "") if entry else ""
+                if avail.lower() in NEGATIVE:
+                    continue                    # said they can't do that day
             candidates.append({
-                "id": key, "name": name, "phone": phone,
+                "id": key, "name": name, "phone": phone, "available_that_day": avail,
                 "times_in_this_group": all_slot_counts.get(key, 0),
                 "times_in_this_session_type": len(dates),
                 "last_visit": max(dates).isoformat(),
             })
-        # Most often in this exact group first, then this kind of group, then most recent.
-        candidates.sort(key=lambda p: (-p["times_in_this_group"], -p["times_in_this_session_type"],
+        # Free that day first, then most often in this exact group, this kind of group, most recent.
+        candidates.sort(key=lambda p: (not bool(p["available_that_day"]), -p["times_in_this_group"],
+                                       -p["times_in_this_session_type"],
                                        -date.fromisoformat(p["last_visit"]).toordinal()))
         # Spots the unbooked regulars would normally take are held for them.
         spots_for_fillers = max(0, open_spots - len(missing_regulars))
@@ -1277,6 +1288,13 @@ root_agent = Agent(
         "not booked first, then fillers, then new-to-group players, each with a "
         "one-line reason and their phone number, and offer to draft texts. For "
         "'who should I text today', call get_win_back_list and summarize.\n\n"
+        "AVAILABILITY: when the owner says when a player is free (e.g. 'Jake can do "
+        "Mondays and Wednesdays after 5'), call update_player once per day with "
+        "column 'Available: MONDAY' ... 'Available: FRIDAY' and the value in his words "
+        "(e.g. 'After 5pm' or 'Yes'). If he says a player CAN'T do a day, set that "
+        "day to 'No'. There are no weekend columns. This availability is used to pick "
+        "and order group fillers and new-to-group suggestions (players marked 'No' "
+        "for a day are skipped). Confirm what you changed.\n\n"
         "MASTER SHEET: to answer questions about a player (level, birth year, "
         "availability, team, notes), call find_player. To change something about "
         "a player, call update_player, but only when the owner clearly asked for "
