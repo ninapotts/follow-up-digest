@@ -1,0 +1,10 @@
+.env
+digest_agent/.env
+digest_agent/service_account.json
+service_account.json
+.venv/
+__pycache__/
+.git/
+wrapped_*/
+*.csv
+*.numbers

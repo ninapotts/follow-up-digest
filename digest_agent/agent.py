@@ -315,9 +315,12 @@ def suggest_new_to_group(group: dict, attendee_keys: set, all_slot_keys: set, ro
     return picks[:max(0, min(r["limit_new_to_group"], spots_left))]
 
 
-def find_group_openings(appts: list, r: dict, skip_ids: set, skip_person, roster=None) -> list:
-    """Recurring group sessions in the coming days that still have room,
-    with filler suggestions. Regulars of a group are never fillers."""
+def find_group_openings(appts: list, r: dict, skip_ids: set, skip_person, roster=None,
+                        target_dates: Optional[list] = None) -> list:
+    """Recurring group sessions that still have room, with filler suggestions.
+    Regulars of a group are never fillers. By default looks at the next
+    occurrence of each group in the coming book_ahead_days; with target_dates,
+    looks at those exact dates instead (today included)."""
     from collections import Counter, defaultdict
     from statistics import median
     today = date.today()
@@ -342,22 +345,28 @@ def find_group_openings(appts: list, r: dict, skip_ids: set, skip_person, roster
 
     window_start = today - timedelta(weeks=r["group_window_weeks"])
     soon = today + timedelta(days=r["book_ahead_days"])
+    if target_dates:
+        first_day, last_day = min(target_dates), max(target_dates)
+    else:
+        first_day, last_day = today + timedelta(days=1), soon
     classes = {}
-    for c in fetch_classes(today + timedelta(days=1), soon):
+    for c in fetch_classes(first_day, last_day):
         t = str(c.get("time") or "")[:16]   # 2027-01-05T17:00
         classes[((c.get("name") or "").strip(), t, (c.get("calendar") or "").strip())] = c
 
     openings = []
     for slot, by_date in slot_dates.items():
         kind, weekday, hhmm, coach = slot
-        past = {d: v for d, v in by_date.items() if window_start < d <= today}
+        if target_dates:
+            nxt = next((d for d in sorted(target_dates) if d.strftime("%A") == weekday), None)
+        else:
+            nxt = next((today + timedelta(days=i) for i in range(1, r["book_ahead_days"] + 1)
+                        if (today + timedelta(days=i)).strftime("%A") == weekday), None)
+        if not nxt or (not target_dates and nxt > soon):
+            continue
+        past = {d: v for d, v in by_date.items() if window_start < d <= today and d != nxt}
         if len({(today - d).days // 7 for d in past}) < r["group_min_weeks"]:
             continue                                   # not a recurring group
-        # Next occurrence in the coming days
-        nxt = next((today + timedelta(days=i) for i in range(1, r["book_ahead_days"] + 1)
-                    if (today + timedelta(days=i)).strftime("%A") == weekday), None)
-        if not nxt or nxt > soon:
-            continue
         booked = by_date.get(nxt, [])
         booked_keys = {client_key(a) for a in booked}
         cls = classes.get((kind, f"{nxt.isoformat()}T{hhmm}", coach))
@@ -590,6 +599,58 @@ def get_win_back_list() -> dict:
     if note:
         out["note"] = note
     return out
+
+
+def get_group_suggestions(day: str = "today", session: str = "") -> dict:
+    """Answers questions like "is there anyone else I should add to this
+    group session today?". For the recurring group sessions on one day, gives
+    open spots, regulars who haven't booked, fillers (have done that group
+    before) and players new to the group who fit it (from the master Sheet).
+    Unlike the daily email, it ignores the cooldown, since the owner is asking.
+
+    Args:
+        day: "today", "tomorrow", a weekday name like "tuesday" (the next one),
+            or a date "YYYY-MM-DD".
+        session: Optional words to pick one group, e.g. "small group",
+            "2015B", "5pm" or a coach name. Blank = every group that day.
+    """
+    from digest_agent import sheet as S
+    today = date.today()
+    d = day.strip().lower()
+    try:
+        if d in ("", "today"):
+            target = today
+        elif d == "tomorrow":
+            target = today + timedelta(days=1)
+        elif d in S.WEEKDAYS:
+            target = next(today + timedelta(days=i) for i in range(0, 7)
+                          if (today + timedelta(days=i)).strftime("%A").lower() == d)
+        else:
+            target = date.fromisoformat(d)
+    except ValueError:
+        return {"error": "Use today, tomorrow, a weekday, or a date like 2027-01-05."}
+    try:
+        appts = load_appointments()
+    except Exception as e:
+        return friendly_error(e)
+    r, dnc, _history, _msg, _note = load_rules()
+
+    def skip(name: str, phone: str) -> bool:      # Do Not Contact still applies
+        return any(S.names_match(x["player"], name) for x in dnc)
+
+    groups = find_group_openings(appts, r, set(), skip, roster=load_roster(), target_dates=[target])
+    if session.strip():
+        def norm(t: str) -> str:
+            return re.sub(r"[^a-z0-9]", "", t.lower())
+        words = [norm(w) for w in session.split() if norm(w)]
+
+        def hay(g) -> str:          # "5:00 PM" also matches "5pm"
+            return norm(f'{g["session_type"]} {g["time"]} {g["time"].replace(":00", "")} {g["coach"]}')
+        groups = [g for g in groups if all(w in hay(g) for w in words)]
+    if not groups:
+        return {"date": target.isoformat(), "groups": [],
+                "message": "No recurring group on that day has open spots (or none matched)."}
+    return {"date": target.isoformat(), "groups": groups}
 
 
 # ---------------------------------------------------------------------------
@@ -926,6 +987,12 @@ root_agent = Agent(
         "find_player, show_settings or show_do_not_contact. Never change anything "
         "the owner did not ask for. If something needs a feature you do not have, "
         "say it was passed on to Nina as a feature request.\n\n"
+        "QUICK CHAT: the owner may chat with you directly. Keep answers short "
+        "and phone-friendly. For questions about who to add to a group session "
+        "(today, tomorrow, a weekday), call get_group_suggestions; list regulars "
+        "not booked first, then fillers, then new-to-group players, each with a "
+        "one-line reason and their phone number, and offer to draft texts. For "
+        "'who should I text today', call get_win_back_list and summarize.\n\n"
         "MASTER SHEET: to answer questions about a player (level, birth year, "
         "availability, team, notes), call find_player. To change something about "
         "a player, call update_player, but only when the owner clearly asked for "
@@ -939,5 +1006,5 @@ root_agent = Agent(
            find_player, update_player, add_to_do_not_contact,
            remove_from_do_not_contact, show_do_not_contact, show_settings,
            update_setting, add_message_rule, remove_message_rule,
-           show_message_rules],
+           show_message_rules, get_group_suggestions],
 )
