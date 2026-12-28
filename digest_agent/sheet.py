@@ -224,6 +224,13 @@ SETTINGS = {
     "book_ahead_days": (7, "Flag weekly regulars with nothing booked in this many days"),
     "weekly_cooldown_days": (6, "Days before the same weekly regular can be flagged again"),
     "limit_weekly": (8, "Max people in 'Weekly regulars not booked'"),
+    # Group sessions with open spots (fillers)
+    "group_keyword": ("group", "Appointment types containing this word are group sessions (comma-separate several)"),
+    "group_min_weeks": (3, "A group time counts as recurring if it ran this many of the last group_window_weeks"),
+    "group_window_weeks": (6, "How many recent weeks to look at for recurring groups"),
+    "filler_lookback_days": (90, "Suggest fillers who did this kind of group in the last this-many days"),
+    "limit_fillers_per_group": (4, "Max filler suggestions per group"),
+    "limit_groups": (4, "Max groups with open spots shown"),
     # Camps
     "camp_keyword": ("camp", "Appointment types containing this word count as camps (comma-separate several)"),
     "camp_days": (30, "Follow up with campers from camps in the last this-many days"),

@@ -48,7 +48,8 @@ JSON_RULES = (
     "Include every person the tool returned. If there is nobody, reply []."
 )
 PROMPTS = {
-    "winback": "Build today's win-back digest. Call get_win_back_list. " + JSON_RULES,
+    "winback": "Build today's digest. Call get_win_back_list. Write a text for every "
+               "person in every section AND every filler in group_openings. " + JSON_RULES,
     "sessions": "Build tomorrow's session reminders. Call get_upcoming_sessions "
                 "with days_ahead=1. " + JSON_RULES,
 }
@@ -230,10 +231,44 @@ def page(title: str, subtitle: str, body: str, top: str = "", footer: str = "") 
         {top}{body}{footer}</body></html>"""
 
 
+def group_section(groups: list, drafts: dict) -> str:
+    """'Open spots in next week's groups': one block per group, fillers below."""
+    groups = [g for g in groups if g.get("fillers") or g.get("regulars_not_booked")]
+    if not groups:
+        return ""
+    out = ['<h3 style="margin:22px 0 2px;">📣 Open spots in upcoming groups</h3>'
+           '<div style="color:#666;font-size:14px;">Recurring groups that still have room, '
+           'with players who\'ve done that group before (not regulars) for any spots '
+           'not held for unbooked regulars.</div>']
+    for g in groups:
+        size = (f'{g["booked"]} booked of {g["capacity"]}' if g["capacity_source"] == "acuity"
+                else f'{g["booked"]} booked, usually {g["capacity"]}')
+        coach = f' · {html.escape(g["coach"])}' if g.get("coach") else ""
+        out.append(
+            f'<div style="margin:16px 0 4px;padding:10px 12px;background:#f3f6ff;border-radius:8px;">'
+            f'<b>{html.escape(g["day"])} · {html.escape(g["time"])}</b><br>'
+            f'{html.escape(g["session_type"])}{coach}<br>'
+            f'<span style="color:#1a73e8;font-weight:bold;">{g["open_spots"]} open</span> · {size}'
+            + (f' · {g["open_spots"] - g["spots_for_fillers"]} held for regulars'
+               if g["open_spots"] > g["spots_for_fillers"] else "")
+            + (f'<br><span style="color:#666;font-size:13px;">Regulars not booked yet (see top): '
+               f'{html.escape(", ".join(g["regulars_not_booked"]))}</span>'
+               if g.get("regulars_not_booked") else "")
+            + '</div>')
+        for f in g["fillers"]:
+            n = f["times_in_this_group"]
+            details = (f'Came to this group {n} time{"s" if n != 1 else ""} · '
+                       f'{f["times_in_this_session_type"]} {html.escape(g["session_type"])} total · '
+                       f'last came {date.fromisoformat(f["last_visit"]).strftime("%b %d")}')
+            out.append(card(f["name"], details, f["phone"], drafts.get(str(f["id"]), "")))
+    return "".join(out)
+
+
 def build_winback(data: dict, drafts: dict, handled: list = None):
     handled = handled or []
     rules = data.get("rules", {})
-    total = sum(len(data.get(key, [])) for key, _, _ in SECTIONS)
+    total = (sum(len(data.get(key, [])) for key, _, _ in SECTIONS)
+             + sum(len(g["fillers"]) for g in data.get("group_openings", [])))
     today = date.today().strftime("%A, %B %d")
     email_title = html.escape(str(rules.get("email_title") or "Who to text today"))
     top, footer = changes_box(handled), help_footer()
@@ -243,6 +278,8 @@ def build_winback(data: dict, drafts: dict, handled: list = None):
 
     parts = []
     for key, title, why in SECTIONS:
+        if key == "first_time_campers":           # groups go right after the regulars
+            parts.append(group_section(data.get("group_openings", []), drafts))
         people = data.get(key, [])
         if not people:
             continue
@@ -316,6 +353,8 @@ def log_sent(data: dict) -> None:
         from digest_agent import sheet as S
         people = [(p["name"], p["phone"], title) for key, title, _ in SECTIONS
                   for p in data.get(key, [])]
+        people += [(f["name"], f["phone"], f'📣 Group filler: {g["session_type"]} {g["day"]}')
+                   for g in data.get("group_openings", []) for f in g["fillers"]]
         S.log_contacts(S.open_sheet(), people)
     except Exception as e:
         print(f"Could not update the Contact Log: {e or type(e).__name__}")

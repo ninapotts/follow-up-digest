@@ -78,11 +78,28 @@ def appt_datetime(appt: dict) -> Optional[datetime]:
         return None
 
 
-def load_clients() -> dict:
+def load_appointments() -> list:
+    today = date.today()
+    return fetch_appointments(today - timedelta(days=LOOKBACK_DAYS),
+                              today + timedelta(days=LOOKAHEAD_DAYS))
+
+
+def fetch_classes(start: date, end: date) -> list:
+    """Open spots for group sessions set up as Acuity 'classes'.
+    Returns [] if his groups aren't classes or the lookup fails."""
+    try:
+        return acuity_get("/availability/classes", {
+            "minDate": start.isoformat(), "maxDate": end.isoformat(),
+            "includeUnavailable": "true"}) or []
+    except Exception:
+        return []
+
+
+def load_clients(appts: Optional[list] = None) -> dict:
     """Builds one summary per client from the Acuity appointments."""
     today = date.today()
-    appts = fetch_appointments(today - timedelta(days=LOOKBACK_DAYS),
-                               today + timedelta(days=LOOKAHEAD_DAYS))
+    if appts is None:
+        appts = load_appointments()
     clients = {}
     for appt in appts:
         key, when = client_key(appt), appt_datetime(appt)
@@ -140,6 +157,113 @@ def load_rules():
 
 SECTION_ORDER = ["weekly_regulars", "regulars_slipping", "first_time_campers",
                  "recent_campers", "new_players", "been_a_while"]
+
+
+def find_group_openings(appts: list, r: dict, skip_ids: set, skip_person) -> list:
+    """Recurring group sessions in the coming days that still have room,
+    with filler suggestions. Regulars of a group are never fillers."""
+    from collections import Counter, defaultdict
+    from statistics import median
+    today = date.today()
+    words = [w.strip().lower() for w in str(r["group_keyword"]).split(",") if w.strip()]
+    camp_words = [w.strip().lower() for w in str(r["camp_keyword"]).split(",") if w.strip()]
+
+    def is_group(kind: str) -> bool:
+        k = kind.lower()
+        return any(w in k for w in words) and not any(w in k for w in camp_words)
+
+    # Every group appointment, keyed by its weekly slot.
+    slot_dates = defaultdict(lambda: defaultdict(list))   # slot -> date -> [appts]
+    type_people = defaultdict(lambda: defaultdict(list))  # type -> client -> [dates]
+    for a in appts:
+        when, kind = appt_datetime(a), (a.get("type") or "").strip()
+        if not when or not is_group(kind):
+            continue
+        slot = (kind, when.strftime("%A"), when.strftime("%H:%M"), (a.get("calendar") or "").strip())
+        slot_dates[slot][when.date()].append(a)
+        if when.date() <= today:
+            type_people[kind][client_key(a)].append(when.date())
+
+    window_start = today - timedelta(weeks=r["group_window_weeks"])
+    soon = today + timedelta(days=r["book_ahead_days"])
+    classes = {}
+    for c in fetch_classes(today + timedelta(days=1), soon):
+        t = str(c.get("time") or "")[:16]   # 2027-01-05T17:00
+        classes[((c.get("name") or "").strip(), t, (c.get("calendar") or "").strip())] = c
+
+    openings = []
+    for slot, by_date in slot_dates.items():
+        kind, weekday, hhmm, coach = slot
+        past = {d: v for d, v in by_date.items() if window_start < d <= today}
+        if len({(today - d).days // 7 for d in past}) < r["group_min_weeks"]:
+            continue                                   # not a recurring group
+        # Next occurrence in the coming days
+        nxt = next((today + timedelta(days=i) for i in range(1, r["book_ahead_days"] + 1)
+                    if (today + timedelta(days=i)).strftime("%A") == weekday), None)
+        if not nxt or nxt > soon:
+            continue
+        booked = by_date.get(nxt, [])
+        booked_keys = {client_key(a) for a in booked}
+        cls = classes.get((kind, f"{nxt.isoformat()}T{hhmm}", coach))
+        if cls and cls.get("slots"):
+            capacity, open_spots, source = int(cls["slots"]), int(cls.get("slotsAvailable") or 0), "acuity"
+        else:
+            capacity = int(round(median(len(v) for v in past.values())))
+            open_spots, source = max(0, capacity - len(booked)), "usual size"
+        if open_spots <= 0:
+            continue
+
+        # Regulars of this slot (handled in the weekly regulars section)
+        attendance = Counter(client_key(a) for v in past.values() for a in v)
+        regulars = {k for k, n in attendance.items() if n >= r["weekly_min_weeks"]}
+        names = {client_key(a): f'{a.get("firstName", "")} {a.get("lastName", "")}'.strip()
+                 for v in by_date.values() for a in v}
+        missing_regulars = sorted(names.get(k, "") for k in regulars - booked_keys)
+
+        # Fillers: did this kind of group recently, not regulars, not booked that day
+        cutoff = today - timedelta(days=r["filler_lookback_days"])
+        all_slot_counts = Counter(client_key(a) for d, v in by_date.items() if d <= today for a in v)
+        booked_that_day = {client_key(a) for a in appts
+                           if (appt_datetime(a) or datetime.min).date() == nxt}
+        candidates = []
+        for key, dates in type_people[kind].items():
+            recent = [d for d in dates if d >= cutoff]
+            if (not recent or key in regulars or key in booked_that_day or key in skip_ids):
+                continue
+            sample = next(a for v in slot_dates.values() for vv in v.values() for a in vv
+                          if client_key(a) == key)
+            name = f'{sample.get("firstName", "")} {sample.get("lastName", "")}'.strip()
+            phone = (sample.get("phone") or "").strip()
+            if skip_person(name, phone):
+                continue
+            candidates.append({
+                "id": key, "name": name, "phone": phone,
+                "times_in_this_group": all_slot_counts.get(key, 0),
+                "times_in_this_session_type": len(dates),
+                "last_visit": max(dates).isoformat(),
+            })
+        # Most often in this exact group first, then this kind of group, then most recent.
+        candidates.sort(key=lambda p: (-p["times_in_this_group"], -p["times_in_this_session_type"],
+                                       -date.fromisoformat(p["last_visit"]).toordinal()))
+        # Spots the unbooked regulars would normally take are held for them.
+        spots_for_fillers = max(0, open_spots - len(missing_regulars))
+        fillers = candidates[:min(r["limit_fillers_per_group"], spots_for_fillers)]
+        openings.append({
+            "group_id": f"{kind}|{nxt.isoformat()}|{hhmm}|{coach}",
+            "session_type": kind, "date": nxt.isoformat(),
+            "day": nxt.strftime("%A, %b %d"), "time": datetime.strptime(hhmm, "%H:%M").strftime("%I:%M %p").lstrip("0"),
+            "coach": coach, "booked": len(booked), "capacity": capacity,
+            "open_spots": open_spots, "spots_for_fillers": spots_for_fillers,
+            "capacity_source": source,
+            "regulars_not_booked": missing_regulars, "fillers": fillers,
+        })
+    openings.sort(key=lambda g: (g["date"], -g["open_spots"]))
+    # Each filler is suggested for one group only (the soonest one).
+    used = set()
+    for g in openings:
+        g["fillers"] = [f for f in g["fillers"] if f["id"] not in used]
+        used.update(f["id"] for f in g["fillers"])
+    return [g for g in openings if g["fillers"] or g["regulars_not_booked"]][:r["limit_groups"]]
 SECTION_LIMIT_KEYS = {"weekly_regulars": "limit_weekly", "regulars_slipping": "limit_regulars",
                       "first_time_campers": "limit_first_camp", "recent_campers": "limit_camp",
                       "new_players": "limit_new", "been_a_while": "limit_while"}
@@ -164,12 +288,16 @@ def get_win_back_list() -> dict:
         - "been_a_while": gone a long time, but not too long.
         Each person has id, name, phone, last_visit, days_since_last_visit,
         last_session_type and total_past_visits (camp days not counted).
+        Plus "group_openings": recurring group sessions in the coming days
+        with open spots, each with session_type, day, time, coach,
+        open_spots and "fillers" (people to invite, each with an id).
         Also "rules", "message_rules" and "today". Or {"error": ...}.
     """
     from collections import Counter
     from digest_agent import sheet as S
     try:
-        clients = load_clients()
+        appts = load_appointments()
+        clients = load_clients(appts)
     except Exception as e:
         return friendly_error(e)
     r, dnc, history, msg_rules, note = load_rules()
@@ -258,7 +386,31 @@ def get_win_back_list() -> dict:
         "new_players": lambda p: p["days_since_last_visit"],
         "been_a_while": lambda p: (-p["total_past_visits"], p["days_since_last_visit"]),
     }
-    out = {k: sorted(sections[k], key=sort_keys[k])[:r[SECTION_LIMIT_KEYS[k]]] for k in SECTION_ORDER}
+    ranked = {k: sorted(sections[k], key=sort_keys[k]) for k in SECTION_ORDER}
+    limit = {k: r[SECTION_LIMIT_KEYS[k]] for k in SECTION_ORDER}
+    out = {}
+
+    # Priority 1: regulars (weekly regulars, then regulars slipping).
+    for k in ("weekly_regulars", "regulars_slipping"):
+        out[k] = ranked[k][:limit[k]]
+    regulars_shown = {p["id"] for k in out for p in out[k]}
+
+    # Priority 2: fillers for groups with open spots (never a regular above).
+    def skip_filler(name: str, phone: str) -> bool:
+        return on_dnc(name) or not cooled_down(contacts(name, phone), r["weekly_cooldown_days"])
+
+    note_extra = ""
+    try:
+        out["group_openings"] = find_group_openings(appts, r, regulars_shown, skip_filler)
+    except Exception as e:
+        out["group_openings"], note_extra = [], f" Group openings failed: {e}"
+    fillers = {f["id"] for g in out["group_openings"] for f in g["fillers"]}
+
+    # Priority 3: everyone else, minus anyone already invited as a filler.
+    for k in ("first_time_campers", "recent_campers", "new_players", "been_a_while"):
+        out[k] = [p for p in ranked[k] if p["id"] not in fillers][:limit[k]]
+    if note_extra:
+        note = (note + note_extra).strip()
     out["rules"] = r
     out["message_rules"] = msg_rules
     out["today"] = today.strftime("%A")
@@ -382,9 +534,11 @@ def update_setting(setting: str, value: str) -> dict:
             cooldown_days, max_reminders, sign_off, email_title, weekly_min_weeks,
             weekly_window_weeks, book_ahead_days, weekly_cooldown_days,
             limit_weekly, camp_keyword, camp_days, camp_offer,
-            limit_first_camp, limit_camp.
+            limit_first_camp, limit_camp, group_keyword, group_min_weeks,
+            group_window_weeks, filler_lookback_days,
+            limit_fillers_per_group, limit_groups.
         value: The new value (a number, except sign_off, email_title,
-            camp_keyword and camp_offer, which are text).
+            camp_keyword, camp_offer and group_keyword, which are text).
     """
     from digest_agent import sheet as S
     try:
@@ -550,6 +704,12 @@ root_agent = Agent(
         "they felt about it and invite them to book the next one.\n"
         "- been_a_while: low pressure and friendly; let them know he would love "
         "to have them back whenever they are ready.\n"
+        "- group_openings: for each group, write a text for every person in "
+        "its fillers list. They have done this kind of group before but are not "
+        "regulars. Friendly invite to grab an open spot: e.g. 'we have a spot "
+        "open in small group Tuesday at 5 next week, want in?'. Mention the coach "
+        "by name if it isn't the owner. Do not write texts for "
+        "regulars_not_booked (they are covered in weekly_regulars).\n"
         "Mention their last session type only if it sounds natural.\n"
         "Session and camp names in the data are long (e.g. 'Thanksgiving Training "
         "Camp (2018-2015s)', '1:2 Training with Coach Juan', 'Small-Group "
