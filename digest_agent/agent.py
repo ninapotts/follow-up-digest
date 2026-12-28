@@ -183,6 +183,16 @@ def year_value(text: str):
     return int(m.group(0)) if m else None
 
 
+def club_value(club: str, team: str) -> str:
+    """'Surf SC' / 'surf' -> 'surf'. Falls back to the first word of Current Team
+    ('Surf U12 ECNL' -> 'surf'). Used only to rank, never to exclude."""
+    text = (club or team or "").lower()
+    words = re.findall(r"[a-z]+", text)
+    stop = {"fc", "sc", "soccer", "club", "academy", "the", "u"}
+    words = [w for w in words if w not in stop]
+    return words[0] if words else ""
+
+
 def load_roster() -> list:
     """Players from the master Sheet (Form Responses 1 + Wait List), with the
     details used to match them to groups. [] if the Sheet isn't available."""
@@ -213,6 +223,8 @@ def load_roster() -> list:
                 "rating": rating_value(t.get(row, "Classification")),
                 "rating_text": t.get(row, "Classification"),
                 "interest": t.get(row, "Training Type (Interest)").lower(),
+                "club": club_value(t.get(row, "Current Club"), t.get(row, "Current Team")),
+                "club_text": t.get(row, "Current Club") or t.get(row, "Current Team"),
                 "availability": {d: t.get(row, f"Available: {d.upper()}").strip()
                                  for d in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")},
                 "waitlisted": waitlisted,
@@ -223,8 +235,9 @@ def load_roster() -> list:
 def suggest_new_to_group(group: dict, attendee_keys: set, all_slot_keys: set, roster: list,
                          r: dict, skip_ids: set, skip_person, booked_that_day: set) -> list:
     """Players from the Sheet who have never been in this group but fit it:
-    same gender, same birth year (rating close to the group's), or up to
-    play_up_years younger with a rating at least the group's usual rating."""
+    same gender; born within the group's age range (rating close to the
+    group's usual rating), or up to play_up_years younger than the group's
+    youngest with a rating at least the group's usual rating."""
     from statistics import median
     from digest_agent import sheet as S
 
@@ -246,11 +259,20 @@ def suggest_new_to_group(group: dict, attendee_keys: set, all_slot_keys: set, ro
     years = [p["birth_year"] for p in members if p["birth_year"]]
     ratings = [p["rating"] for p in members if p["rating"] is not None]
     g_gender = name_gender or (max(set(genders), key=genders.count) if genders else "")
-    g_year = name_year or (int(median(years)) if years else None)
+    # Age range: the year in the group's name, otherwise oldest to youngest attendee.
+    if name_year:
+        oldest = youngest = name_year
+    elif years:
+        oldest, youngest = min(years), max(years)
+    else:
+        oldest = youngest = None
     g_rating = int(round(median(ratings))) if ratings else None
-    if not (g_gender and g_year):
+    from collections import Counter as _C
+    group_clubs = _C(p["club"] for p in members if p["club"])
+    if not (g_gender and oldest):
         return []                      # can't tell who fits this group
-    group["profile"] = {"gender": g_gender, "birth_year": g_year,
+    group["profile"] = {"gender": g_gender,
+                        "birth_years": str(oldest) if oldest == youngest else f"{oldest}–{youngest}",
                         "rating": RATING_SCALE[g_rating] if g_rating is not None else ""}
 
     weekday = datetime.strptime(group["date"], "%Y-%m-%d").strftime("%A")
@@ -260,9 +282,11 @@ def suggest_new_to_group(group: dict, attendee_keys: set, all_slot_keys: set, ro
         if (p["gender"] != g_gender or not p["birth_year"] or matches_key(p, all_slot_keys)
                 or (k and (k in skip_ids or k in booked_that_day))):
             continue
-        years_younger = p["birth_year"] - g_year
-        if years_younger < 0 or years_younger > r["play_up_years"]:
-            continue                   # older players, or too young
+        if p["birth_year"] < oldest:
+            continue                   # older than anyone in the group
+        years_younger = max(0, p["birth_year"] - youngest)   # 0 = within the range
+        if years_younger > r["play_up_years"]:
+            continue                   # too young, even to play up
         if g_rating is not None:
             if p["rating"] is None:
                 continue
@@ -280,10 +304,13 @@ def suggest_new_to_group(group: dict, attendee_keys: set, all_slot_keys: set, ro
             "birth_year": p["birth_year"], "rating": p["rating_text"],
             "plays_up": years_younger > 0, "waitlisted": p["waitlisted"],
             "available_that_day": avail, "interested_in_groups": "group" in p["interest"],
+            "club": p["club_text"], "teammates_in_group": group_clubs.get(p["club"], 0) if p["club"] else 0,
         })
-    # Wait list first, then people who said they're free that day, then group interest, then rating.
+    # Wait list first, then free that day, then same club as players in the group,
+    # then interested in groups, then rating.
     picks.sort(key=lambda x: (not x["waitlisted"], not bool(x["available_that_day"]),
-                              not x["interested_in_groups"], -(rating_value(x["rating"]) or -1)))
+                              -x["teammates_in_group"], not x["interested_in_groups"],
+                              -(rating_value(x["rating"]) or -1)))
     spots_left = group["spots_for_fillers"] - len(group["fillers"])
     return picks[:max(0, min(r["limit_new_to_group"], spots_left))]
 

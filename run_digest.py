@@ -91,6 +91,8 @@ HELP_ITEMS = [
     ("Change the size", "Only show 3 people per section"),
     ("Change the cooldown", "Don't show the same person again for a month"),
     ("Rename the email", "Call this email 'Daily player check-ins'"),
+    ("Group playing up", "Let strong players play up 2 years"),
+    ("Group rating match", "Allow players up to 2 rating steps below the group"),
     ("Sign your texts", "End every text with '- Coach Nick'"),
     ("Change the wording", "On Mondays, start with 'Hope you had a good weekend'"),
     ("Mention something", "Mention winter camp Dec 22–24 until Dec 21"),
@@ -268,7 +270,7 @@ def group_section(groups: list, drafts: dict) -> str:
             prof = g.get("profile", {})
             out.append('<div style="margin:10px 0 2px;color:#444;font-size:14px;"><b>🆕 Could try this '
                        'group for the first time</b> · from the master Sheet, for spots still open '
-                       f'(group is mostly {html.escape(str(prof.get("birth_year", "")))}'
+                       f'(group is born {html.escape(str(prof.get("birth_years", "")))}'
                        f'{" · " + html.escape(prof["rating"]) if prof.get("rating") else ""})</div>')
             for n in g["new_to_group"]:
                 bits = [f'Born {n["birth_year"]}' + (" (playing up)" if n["plays_up"] else "")]
@@ -276,6 +278,9 @@ def group_section(groups: list, drafts: dict) -> str:
                     bits.append(html.escape(n["rating"]))
                 if n["waitlisted"]:
                     bits.append("on the Wait List")
+                if n.get("teammates_in_group"):
+                    t = n["teammates_in_group"]
+                    bits.append(f'same club as {t} player{"s" if t != 1 else ""} in this group')
                 if n["available_that_day"]:
                     bits.append(f'free that day: {html.escape(n["available_that_day"])}')
                 out.append(card(n["name"], " · ".join(bits), n["phone"], drafts.get(str(n["id"]), "")))
