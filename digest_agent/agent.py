@@ -119,6 +119,7 @@ def load_clients(appts: Optional[list] = None) -> dict:
         c[bucket].append((when.date(), kind))
         if bucket == "past":
             c["past_times"].append((when, kind))
+            c.setdefault("locations", []).append((appt.get("location") or "").strip())
     return clients
 
 
@@ -137,6 +138,44 @@ def friendly_error(e: Exception) -> dict:
 # TOOLS
 # The code makes the yes/no decisions; the agent only writes the messages.
 # ---------------------------------------------------------------------------
+def when_text(d: date) -> str:
+    """'today', 'tomorrow', 'this Thursday' or 'next Tuesday' (as he'd say it)."""
+    days = (d - date.today()).days
+    if days == 0:
+        return "today"
+    if days == 1:
+        return "tomorrow"
+    return f'{"this" if days < 7 else "next"} {d.strftime("%A")}'
+
+
+def parent_lookup() -> dict:
+    """Parent/guardian names from the interest form, by phone and player name.
+    {} if the form isn't connected."""
+    if not os.getenv("INTEREST_SHEET_ID"):
+        return {}
+    try:
+        from digest_agent import interest as I
+        from digest_agent import sheet as S
+        _ws, _cols, responses = I.load_responses()
+    except Exception:
+        return {}
+    out = {}
+    for r in responses:
+        if r["parent"]:
+            ph = I.phone_digits(r["phone"])
+            if ph:
+                out[ph] = r["parent"]
+            out["name:" + S.norm_name(r["player"])] = r["parent"]
+    return out
+
+
+def add_parent(person: dict, parents: dict, name_key: str = "name") -> None:
+    from digest_agent import interest as I
+    from digest_agent import sheet as S
+    person["parent"] = (parents.get(I.phone_digits(person.get("phone", "")))
+                        or parents.get("name:" + S.norm_name(person.get(name_key, ""))) or "")
+
+
 def load_rules():
     """Settings, Do Not Contact list and contact history from the master
     Google Sheet. If the Sheet isn't set up or can't be reached, the
@@ -420,7 +459,11 @@ def find_group_openings(appts: list, r: dict, skip_ids: set, skip_person, roster
             "_booked_that_day": booked_that_day,
             "group_id": f"{kind}|{nxt.isoformat()}|{hhmm}|{coach}",
             "session_type": kind, "date": nxt.isoformat(),
-            "day": nxt.strftime("%A, %b %d"), "time": datetime.strptime(hhmm, "%H:%M").strftime("%I:%M %p").lstrip("0"),
+            "day": nxt.strftime("%A, %b %d"), "when": when_text(nxt),
+            "location": Counter((a.get("location") or "").strip() for v in by_date.values()
+                                for a in v if (a.get("location") or "").strip()).most_common(1)[0][0]
+                        if any((a.get("location") or "").strip() for v in by_date.values() for a in v) else "",
+            "time": datetime.strptime(hhmm, "%H:%M").strftime("%I:%M %p").lstrip("0"),
             "coach": coach, "booked": len(booked), "capacity": capacity,
             "open_spots": open_spots, "spots_for_fillers": spots_for_fillers,
             "capacity_source": source,
@@ -529,6 +572,13 @@ def get_win_back_list() -> dict:
                     usual_type = Counter(k for _, k in recent).most_common(1)
                     person["usual_slot"] = f"{slot[0][0][0]} {slot[0][0][1]}" if slot else ""
                     person["usual_session_type"] = usual_type[0][0] if usual_type else last_type
+                    if slot:
+                        day_name = slot[0][0][0]
+                        nxt = next(today + timedelta(days=i) for i in range(1, 8)
+                                   if (today + timedelta(days=i)).strftime("%A") == day_name)
+                        person["next_usual_session"] = f'{when_text(nxt)} at {slot[0][0][1]}'
+                    locs = [l for l in c.get("locations", [])[-6:] if l]
+                    person["usual_location"] = Counter(locs).most_common(1)[0][0] if locs else ""
                     person["weeks_trained_recently"] = len(weeks_with_session)
                     sections["weekly_regulars"].append(person)
             continue                       # weekly regulars never fall into the other sections
@@ -593,6 +643,13 @@ def get_win_back_list() -> dict:
         out[k] = [p for p in ranked[k] if p["id"] not in fillers][:limit[k]]
     if note_extra:
         note = (note + note_extra).strip()
+    parents = parent_lookup()
+    for k in SECTION_ORDER:
+        for p in out[k]:
+            add_parent(p, parents)
+    for g in out["group_openings"]:
+        for p in g["fillers"] + g.get("new_to_group", []):
+            add_parent(p, parents)
     out["rules"] = r
     out["message_rules"] = msg_rules
     out["today"] = today.strftime("%A")
@@ -1131,41 +1188,57 @@ root_agent = Agent(
         "- follow_ups (contacted, never booked): like his check-in example above: "
         "how is <player> doing with soccer lately, mention what they wanted to work "
         "on, still interested, happy to find a day/time.\n\n"
-        "WIN-BACK DIGEST: call get_win_back_list. Write a text for every person, "
-        "matched to their section:\n"
-        "- weekly_regulars: they train most weeks but have nothing booked for "
-        "the coming week. Friendly heads-up, e.g. 'just letting you know we have "
-        "<usual_session_type> <usual_slot day/time> next week, want me to lock "
-        "you in?'. Use usual_slot and usual_session_type. Never imply they "
-        "missed anything.\n"
-        "- regulars_slipping: they are regulars; casual, like a coach who "
-        "noticed they have not been around; invite them back to training.\n"
-        "- first_time_campers: thank them for coming to camp (camp_type), and "
-        "suggest rules.camp_offer as the next step to keep improving.\n"
-        "- recent_campers: great seeing them at camp; keep the momentum going "
-        "and invite them back to regular sessions.\n"
-        "- new_players: they came once or twice and never rebooked; ask how "
-        "they felt about it and invite them to book the next one.\n"
-        "- been_a_while: low pressure and friendly; let them know he would love "
-        "to have them back whenever they are ready.\n"
-        "- group_openings: for each group, write a text for every person in "
-        "its fillers list. They have done this kind of group before but are not "
-        "regulars. Friendly invite to grab an open spot: e.g. 'we have a spot "
-        "open in small group Tuesday at 5 next week, want in?'. Mention the coach "
-        "by name if it isn't the owner. Also write a text for every person in its "
-        "new_to_group list: they have never been in this group but fit it (age, "
-        "gender, level). Invite them to try it for the first time, e.g. 'we have a "
-        "Tuesday 5pm small group with players your age and level, want to try "
-        "it?'. If plays_up is true, you may say it's a group a bit older that "
-        "fits their level. If waitlisted is true, tell them a spot opened up. "
-        "Do not write texts for regulars_not_booked (they are covered in "
-        "weekly_regulars).\n"
-        "Mention their last session type only if it sounds natural.\n"
-        "Session and camp names in the data are long (e.g. 'Thanksgiving Training "
-        "Camp (2018-2015s)', '1:2 Training with Coach Juan', 'Small-Group "
-        "Training'). Say them the way a coach would in a text: 'Thanksgiving camp', "
-        "'your 1:2 with Coach Juan', 'small group'. Never paste birth-year ranges "
-        "or the full official name.\n\n"
+        "WHO TO TEXT TODAY (get_win_back_list): every person has 'parent' (may be "
+        "blank) and the player's 'name'. Texts go to the parent's phone: open with "
+        "'Hi <parent first name>!' when parent is known, otherwise just 'Hi!' and "
+        "refer to the player by first name. Never greet the parent with the "
+        "player's name. get_win_back_list.today is today's weekday; on Sunday or "
+        "Monday add 'hope you all had a great weekend!'. Use 'he/him' or 'she/her' only if you know; otherwise "
+        "use the player's name. Say WHEN (use the given when / next_usual_session "
+        "text like 'tomorrow at 5:30 PM') and WHERE only if a location is given. "
+        "Write each section like the matching example of his:\n"
+        "- weekly_regulars (train most weeks, nothing booked for their usual "
+        "session): his weekly check-in. 'Hi <parent>! Just wanted to check in and "
+        "see if <player> is available <next_usual_session> [at <usual_location>] and "
+        "interested in training. Please let me know, thanks!' Mention the session "
+        "type casually (small group, 1:2) if it helps. Never imply they missed "
+        "anything.\n"
+        "- regulars_slipping (trained a lot, not in a while): like his group "
+        "example. 'Hi <parent>, hope you all are doing well! I just wanted to let "
+        "you know we still have <session type> going [on <day>]. Please let me know "
+        "if <player> is available and interested in training again. We'd be happy "
+        "to have him/her. Thanks!'\n"
+        "- group_openings fillers (did this group before, not regulars): like his "
+        "1:2 example. 'Hey <parent>, just wanted to check in and see if <player> is "
+        "available <when> to join the <session type> at <time> [at <location>]. "
+        "Please let me know, thanks!' Mention the coach by name if it isn't Nick.\n"
+        "- group_openings new_to_group (never been in this group, fits it): 'Hi "
+        "<parent>! I'll be having a <session type> <when> at <time> [at <location>] "
+        "with players around <player>'s age and level. Please let me know if "
+        "<player> is available and interested in joining. We'd be happy to have "
+        "him/her. Thanks!' If waitlisted, say a spot opened up. If plays_up, say "
+        "it's a slightly older group that fits their level.\n"
+        "- first_time_campers: like his after-first-session follow-up, shorter. "
+        "Thank them for coming to <camp>, it was great getting to work with "
+        "<player>, then suggest <rules.camp_offer> to keep developing, and ask them "
+        "to let you know if they're interested. Sign 'Thanks,\\n– Coach Nick Potts'.\n"
+        "- recent_campers: great having <player> at <camp>; to keep it going, "
+        "suggest getting back into training (small group or 1:2 with a teammate "
+        "or friend). Please let me know if interested. Thanks!\n"
+        "- new_players (came once or twice): like his after-first-session "
+        "follow-up, shorter: it was great getting to work with <player>; ask if "
+        "they'd like to set up the next session; offer small group or 1:2 as an "
+        "option. Please let me know, thanks!\n"
+        "- been_a_while: like his form follow-up: 'Hi <parent>! Just wanted to "
+        "check in and see how <player> is doing with soccer lately. I'd be more than "
+        "happy to help keep developing his/her game. Please let me know if you're "
+        "still interested in training and we can find a day/time. Thanks!'\n"
+        "Where it fits, gently suggest 1:2 or small group (e.g. 'if anyone else "
+        "would like to join, we could make it a 1:2'), never pushy. Session and "
+        "camp names in the data are long (e.g. 'Thanksgiving Training Camp "
+        "(2018-2015s)', '1:2 Training with Coach Juan', 'Small-Group Training'). "
+        "Say them the way he would: 'Thanksgiving camp', '1:2 with Coach Juan', "
+        "'small group session'. Never paste birth-year ranges.\n\n"
         "SESSION REMINDERS: call get_upcoming_sessions (days_ahead=1 unless "
         "told otherwise). Write a short reminder for each session with the "
         "first name, the day (tomorrow or today), the time and the session "
