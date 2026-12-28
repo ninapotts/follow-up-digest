@@ -35,7 +35,11 @@ from digest_agent.agent import (  # noqa: E402
 
 GMAIL_ADDRESS = os.environ["GMAIL_ADDRESS"]          # the account that sends
 GMAIL_APP_PASSWORD = os.environ["GMAIL_APP_PASSWORD"]
-DIGEST_TO = os.environ["DIGEST_TO"]                  # who gets the digest
+# Who gets the digest: one address, or several separated by commas,
+# e.g. "nina@gmail.com, brother@gmail.com"
+DIGEST_TO = [e.strip() for e in os.environ["DIGEST_TO"].split(",") if e.strip()]
+if not DIGEST_TO:
+    raise SystemExit("DIGEST_TO is empty: add at least one email address.")
 
 JSON_RULES = (
     "Reply with ONLY a JSON array and nothing else, no code fences. "
@@ -187,11 +191,11 @@ def send_email(subject: str, html_body: str) -> None:
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
     msg["From"] = GMAIL_ADDRESS
-    msg["To"] = DIGEST_TO
+    msg["To"] = ", ".join(DIGEST_TO)
     msg.attach(MIMEText(html_body, "html"))
     with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
         server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
-        server.sendmail(GMAIL_ADDRESS, [DIGEST_TO], msg.as_string())
+        server.sendmail(GMAIL_ADDRESS, DIGEST_TO, msg.as_string())
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +215,7 @@ def main() -> None:
     builder = build_winback if mode == "winback" else build_sessions
     subject, html_body = builder(data, drafts)
     send_email(subject, html_body)
-    print(f"Sent '{subject}' to {DIGEST_TO}")
+    print(f"Sent '{subject}' to {', '.join(DIGEST_TO)}")
 
 
 if __name__ == "__main__":
