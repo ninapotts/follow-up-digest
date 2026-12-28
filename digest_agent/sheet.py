@@ -231,6 +231,10 @@ SETTINGS = {
     "filler_lookback_days": (90, "Suggest fillers who did this kind of group in the last this-many days"),
     "limit_fillers_per_group": (4, "Max filler suggestions per group"),
     "limit_groups": (4, "Max groups with open spots shown"),
+    # New players for groups (from the master Sheet), lowest priority
+    "limit_new_to_group": (3, "Max new-to-this-group suggestions per group (only for spots still open)"),
+    "play_up_years": (1, "How many years younger a highly rated player can be to play up"),
+    "rating_tolerance": (1, "How many steps below the group's usual rating a same-age player can be (A-, B+ ... = steps)"),
     # Camps
     "camp_keyword": ("camp", "Appointment types containing this word count as camps (comma-separate several)"),
     "camp_days": (30, "Follow up with campers from camps in the last this-many days"),

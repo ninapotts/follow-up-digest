@@ -1,6 +1,8 @@
 """Runs the digest agent once and emails the result.
 
-    python run_digest.py winback    -> "Players to win back" email (daily, 6:45am)
+    python run_digest.py winback    -> "Who to text today" email (daily, 6:45am)
+    python run_digest.py preview    -> same email, but nobody is recorded in the
+                                       Contact Log and replies are left alone (for testing)
     python run_digest.py replies    -> handle new email replies and confirm (hourly)
     python run_digest.py sessions   -> "Tomorrow's sessions" email (not scheduled)
 """
@@ -49,7 +51,8 @@ JSON_RULES = (
 )
 PROMPTS = {
     "winback": "Build today's digest. Call get_win_back_list. Write a text for every "
-               "person in every section AND every filler in group_openings. " + JSON_RULES,
+               "person in every section AND every filler and new_to_group person in "
+               "group_openings. " + JSON_RULES,
     "sessions": "Build tomorrow's session reminders. Call get_upcoming_sessions "
                 "with days_ahead=1. " + JSON_RULES,
 }
@@ -233,7 +236,7 @@ def page(title: str, subtitle: str, body: str, top: str = "", footer: str = "") 
 
 def group_section(groups: list, drafts: dict) -> str:
     """'Open spots in next week's groups': one block per group, fillers below."""
-    groups = [g for g in groups if g.get("fillers") or g.get("regulars_not_booked")]
+    groups = [g for g in groups if g.get("fillers") or g.get("regulars_not_booked") or g.get("new_to_group")]
     if not groups:
         return ""
     out = ['<h3 style="margin:22px 0 2px;">📣 Open spots in upcoming groups</h3>'
@@ -261,6 +264,21 @@ def group_section(groups: list, drafts: dict) -> str:
                        f'{f["times_in_this_session_type"]} {html.escape(g["session_type"])} total · '
                        f'last came {date.fromisoformat(f["last_visit"]).strftime("%b %d")}')
             out.append(card(f["name"], details, f["phone"], drafts.get(str(f["id"]), "")))
+        if g.get("new_to_group"):
+            prof = g.get("profile", {})
+            out.append('<div style="margin:10px 0 2px;color:#444;font-size:14px;"><b>🆕 Could try this '
+                       'group for the first time</b> · from the master Sheet, for spots still open '
+                       f'(group is mostly {html.escape(str(prof.get("birth_year", "")))}'
+                       f'{" · " + html.escape(prof["rating"]) if prof.get("rating") else ""})</div>')
+            for n in g["new_to_group"]:
+                bits = [f'Born {n["birth_year"]}' + (" (playing up)" if n["plays_up"] else "")]
+                if n["rating"]:
+                    bits.append(html.escape(n["rating"]))
+                if n["waitlisted"]:
+                    bits.append("on the Wait List")
+                if n["available_that_day"]:
+                    bits.append(f'free that day: {html.escape(n["available_that_day"])}')
+                out.append(card(n["name"], " · ".join(bits), n["phone"], drafts.get(str(n["id"]), "")))
     return "".join(out)
 
 
@@ -268,7 +286,7 @@ def build_winback(data: dict, drafts: dict, handled: list = None):
     handled = handled or []
     rules = data.get("rules", {})
     total = (sum(len(data.get(key, [])) for key, _, _ in SECTIONS)
-             + sum(len(g["fillers"]) for g in data.get("group_openings", [])))
+             + sum(len(g["fillers"]) + len(g.get("new_to_group", [])) for g in data.get("group_openings", [])))
     today = date.today().strftime("%A, %B %d")
     email_title = html.escape(str(rules.get("email_title") or "Who to text today"))
     top, footer = changes_box(handled), help_footer()
@@ -355,6 +373,8 @@ def log_sent(data: dict) -> None:
                   for p in data.get(key, [])]
         people += [(f["name"], f["phone"], f'📣 Group filler: {g["session_type"]} {g["day"]}')
                    for g in data.get("group_openings", []) for f in g["fillers"]]
+        people += [(n["name"], n["phone"], f'🆕 New to group: {g["session_type"]} {g["day"]}')
+                   for g in data.get("group_openings", []) for n in g.get("new_to_group", [])]
         S.log_contacts(S.open_sheet(), people)
     except Exception as e:
         print(f"Could not update the Contact Log: {e or type(e).__name__}")
@@ -376,11 +396,14 @@ def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "winback"
     if mode == "replies":
         return confirm_replies()
+    preview = mode == "preview"
+    if preview:
+        mode = "winback"
     if mode not in PROMPTS:
         sys.exit("Usage: python run_digest.py [winback|replies|sessions]")
 
     # 1. Act on the owner's replies first, so today's email follows them.
-    handled = process_replies() if mode == "winback" else []
+    handled = process_replies() if mode == "winback" and not preview else []
 
     # 2. The data comes straight from the code (names, phones, dates).
     data = get_win_back_list() if mode == "winback" else get_upcoming_sessions(1)
@@ -392,14 +415,18 @@ def main() -> None:
 
     if mode == "winback":
         subject, html_body = build_winback(data, drafts, handled)
+        if preview:
+            subject = "[PREVIEW] " + subject
     else:
         subject, html_body = build_sessions(data, drafts)
     send_email(subject, html_body)
     print(f"Sent '{subject}' to {', '.join(DIGEST_TO)}")
 
     # 4. Remember who was suggested, so they aren't repeated tomorrow.
-    if mode == "winback":
+    if mode == "winback" and not preview:
         log_sent(data)
+    elif preview:
+        print("Preview: nobody was recorded in the Contact Log.")
 
 
 if __name__ == "__main__":

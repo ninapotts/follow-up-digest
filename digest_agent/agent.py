@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import date, datetime, timedelta
 from typing import Optional
 
@@ -159,7 +160,135 @@ SECTION_ORDER = ["weekly_regulars", "regulars_slipping", "first_time_campers",
                  "recent_campers", "new_players", "been_a_while"]
 
 
-def find_group_openings(appts: list, r: dict, skip_ids: set, skip_person) -> list:
+RATING_SCALE = ["C-", "C", "C+", "B-", "B", "B+", "A-", "A", "A+"]
+NEGATIVE = {"no", "n", "none", "n/a", "na", "not available", "unavailable", "x"}
+
+
+def rating_value(text: str):
+    t = str(text or "").strip().upper().replace(" ", "")
+    return RATING_SCALE.index(t) if t in RATING_SCALE else None
+
+
+def gender_value(text: str) -> str:
+    t = str(text or "").strip().lower()
+    if t[:1] in ("m", "b"):
+        return "M"
+    if t[:1] in ("f", "g", "w"):
+        return "F"
+    return ""
+
+
+def year_value(text: str):
+    m = re.search(r"(19|20)\d\d", str(text or ""))
+    return int(m.group(0)) if m else None
+
+
+def load_roster() -> list:
+    """Players from the master Sheet (Form Responses 1 + Wait List), with the
+    details used to match them to groups. [] if the Sheet isn't available."""
+    from digest_agent import sheet as S
+    if not os.getenv("SHEET_ID"):
+        return []
+    try:
+        sh, tab = S.master()
+        tabs = [(tab, False)]
+        wait = S.waitlist(sh)
+        if wait:
+            tabs.append((wait, True))
+    except Exception:
+        return []
+    roster = []
+    for t, waitlisted in tabs:
+        for i, row in enumerate(t.rows, start=2):
+            name = t.get(row, "Player Name")
+            if not name:
+                continue
+            roster.append({
+                "name": name,
+                "email": S.norm_email(t.get(row, "Email")),
+                "phone_raw": t.get(row, "Phone"),
+                "phone": S.norm_phone(t.get(row, "Phone")),
+                "gender": gender_value(t.get(row, "Gender")),
+                "birth_year": year_value(t.get(row, "Birth Year")),
+                "rating": rating_value(t.get(row, "Classification")),
+                "rating_text": t.get(row, "Classification"),
+                "interest": t.get(row, "Training Type (Interest)").lower(),
+                "availability": {d: t.get(row, f"Available: {d.upper()}").strip()
+                                 for d in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")},
+                "waitlisted": waitlisted,
+            })
+    return roster
+
+
+def suggest_new_to_group(group: dict, attendee_keys: set, all_slot_keys: set, roster: list,
+                         r: dict, skip_ids: set, skip_person, booked_that_day: set) -> list:
+    """Players from the Sheet who have never been in this group but fit it:
+    same gender, same birth year (rating close to the group's), or up to
+    play_up_years younger with a rating at least the group's usual rating."""
+    from statistics import median
+    from digest_agent import sheet as S
+
+    def key_of(p):
+        return p["email"] or p["phone"]
+
+    def matches_key(p, keys):
+        return (p["email"] and p["email"] in keys) or (p["phone"] and any(
+            k.endswith(p["phone"]) for k in keys if k and k[-10:].isdigit()))
+
+    # The group's usual gender, birth year and rating, from its attendees in the Sheet.
+    members = [p for p in roster if matches_key(p, attendee_keys)]
+    name_year = year_value(group["session_type"])
+    name_gender = ""
+    m = re.search(r"(19|20)\d\d\s*([BG])\b", group["session_type"], re.I)
+    if m:
+        name_gender = "M" if m.group(2).upper() == "B" else "F"
+    genders = [p["gender"] for p in members if p["gender"]]
+    years = [p["birth_year"] for p in members if p["birth_year"]]
+    ratings = [p["rating"] for p in members if p["rating"] is not None]
+    g_gender = name_gender or (max(set(genders), key=genders.count) if genders else "")
+    g_year = name_year or (int(median(years)) if years else None)
+    g_rating = int(round(median(ratings))) if ratings else None
+    if not (g_gender and g_year):
+        return []                      # can't tell who fits this group
+    group["profile"] = {"gender": g_gender, "birth_year": g_year,
+                        "rating": RATING_SCALE[g_rating] if g_rating is not None else ""}
+
+    weekday = datetime.strptime(group["date"], "%Y-%m-%d").strftime("%A")
+    picks = []
+    for p in roster:
+        k = key_of(p)
+        if (p["gender"] != g_gender or not p["birth_year"] or matches_key(p, all_slot_keys)
+                or (k and (k in skip_ids or k in booked_that_day))):
+            continue
+        years_younger = p["birth_year"] - g_year
+        if years_younger < 0 or years_younger > r["play_up_years"]:
+            continue                   # older players, or too young
+        if g_rating is not None:
+            if p["rating"] is None:
+                continue
+            if years_younger == 0 and p["rating"] < g_rating - r["rating_tolerance"]:
+                continue
+            if years_younger > 0 and p["rating"] < g_rating:
+                continue               # playing up needs at least the group's rating
+        avail = p["availability"].get(weekday, "")
+        if avail.lower() in NEGATIVE:
+            continue
+        if skip_person(p["name"], p["phone_raw"]):
+            continue
+        picks.append({
+            "id": k or f"sheet:{p['name']}", "name": p["name"], "phone": p["phone_raw"],
+            "birth_year": p["birth_year"], "rating": p["rating_text"],
+            "plays_up": years_younger > 0, "waitlisted": p["waitlisted"],
+            "available_that_day": avail, "interested_in_groups": "group" in p["interest"],
+        })
+    # Wait list first, then people who said they're free that day, then group interest, then rating.
+    picks.sort(key=lambda x: (not x["waitlisted"], not bool(x["available_that_day"]),
+                              not x["interested_in_groups"], -(rating_value(x["rating"]) or -1)))
+    spots_left = group["spots_for_fillers"] - len(group["fillers"])
+    return picks[:max(0, min(r["limit_new_to_group"], spots_left))]
+
+
+def find_group_openings(appts: list, r: dict, skip_ids: set, skip_person, roster=None) -> list:
     """Recurring group sessions in the coming days that still have room,
     with filler suggestions. Regulars of a group are never fillers."""
     from collections import Counter, defaultdict
@@ -248,7 +377,11 @@ def find_group_openings(appts: list, r: dict, skip_ids: set, skip_person) -> lis
         # Spots the unbooked regulars would normally take are held for them.
         spots_for_fillers = max(0, open_spots - len(missing_regulars))
         fillers = candidates[:min(r["limit_fillers_per_group"], spots_for_fillers)]
+        recent_attendees = {client_key(a) for v in past.values() for a in v}
+        all_slot_keys = {client_key(a) for v in by_date.values() for a in v}
         openings.append({
+            "_attendees": recent_attendees, "_all_keys": all_slot_keys,
+            "_booked_that_day": booked_that_day,
             "group_id": f"{kind}|{nxt.isoformat()}|{hhmm}|{coach}",
             "session_type": kind, "date": nxt.isoformat(),
             "day": nxt.strftime("%A, %b %d"), "time": datetime.strptime(hhmm, "%H:%M").strftime("%I:%M %p").lstrip("0"),
@@ -263,7 +396,19 @@ def find_group_openings(appts: list, r: dict, skip_ids: set, skip_person) -> lis
     for g in openings:
         g["fillers"] = [f for f in g["fillers"] if f["id"] not in used]
         used.update(f["id"] for f in g["fillers"])
-    return [g for g in openings if g["fillers"] or g["regulars_not_booked"]][:r["limit_groups"]]
+    # Lowest priority: players new to the group, only for spots still open.
+    for g in openings:
+        g["new_to_group"] = []
+        if roster:
+            g["new_to_group"] = suggest_new_to_group(
+                g, g["_attendees"], g["_all_keys"], roster, r, skip_ids | used,
+                skip_person, g["_booked_that_day"])
+            used.update(x["id"] for x in g["new_to_group"])
+    for g in openings:
+        for k in ("_attendees", "_all_keys", "_booked_that_day"):
+            g.pop(k, None)
+    return [g for g in openings
+            if g["fillers"] or g["regulars_not_booked"] or g["new_to_group"]][:r["limit_groups"]]
 SECTION_LIMIT_KEYS = {"weekly_regulars": "limit_weekly", "regulars_slipping": "limit_regulars",
                       "first_time_campers": "limit_first_camp", "recent_campers": "limit_camp",
                       "new_players": "limit_new", "been_a_while": "limit_while"}
@@ -401,10 +546,11 @@ def get_win_back_list() -> dict:
 
     note_extra = ""
     try:
-        out["group_openings"] = find_group_openings(appts, r, regulars_shown, skip_filler)
+        out["group_openings"] = find_group_openings(appts, r, regulars_shown, skip_filler,
+                                                    roster=load_roster())
     except Exception as e:
         out["group_openings"], note_extra = [], f" Group openings failed: {e}"
-    fillers = {f["id"] for g in out["group_openings"] for f in g["fillers"]}
+    fillers = {f["id"] for g in out["group_openings"] for f in g["fillers"] + g.get("new_to_group", [])}
 
     # Priority 3: everyone else, minus anyone already invited as a filler.
     for k in ("first_time_campers", "recent_campers", "new_players", "been_a_while"):
@@ -536,7 +682,8 @@ def update_setting(setting: str, value: str) -> dict:
             limit_weekly, camp_keyword, camp_days, camp_offer,
             limit_first_camp, limit_camp, group_keyword, group_min_weeks,
             group_window_weeks, filler_lookback_days,
-            limit_fillers_per_group, limit_groups.
+            limit_fillers_per_group, limit_groups, limit_new_to_group,
+            play_up_years, rating_tolerance.
         value: The new value (a number, except sign_off, email_title,
             camp_keyword, camp_offer and group_keyword, which are text).
     """
@@ -708,8 +855,14 @@ root_agent = Agent(
         "its fillers list. They have done this kind of group before but are not "
         "regulars. Friendly invite to grab an open spot: e.g. 'we have a spot "
         "open in small group Tuesday at 5 next week, want in?'. Mention the coach "
-        "by name if it isn't the owner. Do not write texts for "
-        "regulars_not_booked (they are covered in weekly_regulars).\n"
+        "by name if it isn't the owner. Also write a text for every person in its "
+        "new_to_group list: they have never been in this group but fit it (age, "
+        "gender, level). Invite them to try it for the first time, e.g. 'we have a "
+        "Tuesday 5pm small group with players your age and level, want to try "
+        "it?'. If plays_up is true, you may say it's a group a bit older that "
+        "fits their level. If waitlisted is true, tell them a spot opened up. "
+        "Do not write texts for regulars_not_booked (they are covered in "
+        "weekly_regulars).\n"
         "Mention their last session type only if it sounds natural.\n"
         "Session and camp names in the data are long (e.g. 'Thanksgiving Training "
         "Camp (2018-2015s)', '1:2 Training with Coach Juan', 'Small-Group "
