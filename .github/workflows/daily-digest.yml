@@ -21,6 +21,7 @@ jobs:
       OWNER_CALENDAR: ${{ secrets.OWNER_CALENDAR }}
       SHEET_ID: ${{ secrets.SHEET_ID }}
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      OWNER_EMAILS: ${{ secrets.OWNER_EMAILS }}
     steps:
       - uses: actions/checkout@v4
 

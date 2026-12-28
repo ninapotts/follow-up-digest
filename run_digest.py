@@ -32,6 +32,7 @@ from digest_agent.agent import (  # noqa: E402
     get_win_back_list,
     root_agent,
 )
+import replies  # noqa: E402
 
 GMAIL_ADDRESS = os.environ["GMAIL_ADDRESS"]          # the account that sends
 GMAIL_APP_PASSWORD = os.environ["GMAIL_APP_PASSWORD"]
@@ -55,11 +56,31 @@ PROMPTS = {
 
 SECTIONS = [
     ("regulars_slipping", "🔥 Regulars slipping",
-     "Came 3+ times, but nothing booked in 2–6 weeks."),
+     "Came {regular_min_visits}+ times, but nothing booked in {regular_min_days}–{regular_max_days} days."),
     ("new_players", "👋 New players",
-     "Came once or twice in the last 6 weeks and haven't booked again."),
+     "Came once or twice, {new_min_days}–{new_max_days} days ago, and haven't booked again."),
     ("been_a_while", "🕰️ Been a while",
-     "Haven't been in for 7–14 weeks."),
+     "Haven't been in for {regular_max_days}–{max_days_since_last} days."),
+]
+
+REPLY_PROMPT = (
+    "The owner replied to the daily email. Their message:\n\"\"\"\n{body}\n\"\"\"\n"
+    "Do what it asks using your tools. Then reply with ONLY a short plain-text "
+    "summary: one line per change you made or question you answered, each line "
+    "starting with '- '. If nothing needed doing, reply '- No changes needed.'"
+)
+
+HELP_ITEMS = [
+    ("Skip someone", "Don't text Jane Doe anymore, she moved"),
+    ("Pause someone", "Maria's injured, skip her until March 1"),
+    ("Bring someone back", "Add Jane Doe back to the list"),
+    ("Update a player", "Set Liam Garcia's classification to B+"),
+    ("Add a note", "Note for Sam Lee: Tuesdays only"),
+    ("Change the timing", "Wait 3 weeks before regulars count as slipping"),
+    ("Change the size", "Only show 3 people per section"),
+    ("Change the cooldown", "Don't show the same person again for a month"),
+    ("Sign your texts", "End every text with '- Coach Nick'"),
+    ("Ask a question", "What level is Jake Miller? / Who's on the do-not-contact list?"),
 ]
 
 
@@ -80,6 +101,27 @@ async def run_agent(prompt: str) -> str:
         if event.is_final_response() and event.content and event.content.parts:
             final_text = "".join(p.text or "" for p in event.content.parts)
     return final_text
+
+
+def process_replies() -> list:
+    """Handles the owner's email replies. Returns [(sender, what they wrote, summary)]."""
+    results = []
+    try:
+        conn, found = replies.fetch_owner_replies(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+    except Exception as e:
+        print(f"Could not read replies: {e}")
+        return [("", "", f"- Couldn't check your replies today ({e}). They'll be read tomorrow.")]
+    for imap_id, sender, _subject, body in found:
+        try:
+            summary = asyncio.run(run_agent(REPLY_PROMPT.format(body=body))).strip()
+            replies.mark_done(conn, imap_id)
+        except Exception as e:
+            summary = f"- Couldn't handle this one yet ({e}). It will be tried again tomorrow."
+        results.append((sender, body, summary or "- No changes needed."))
+        print(f"Handled reply from {sender}")
+    if conn:
+        conn.logout()
+    return results
 
 
 def parse_drafts(text: str) -> dict:
@@ -135,37 +177,74 @@ def card(name: str, details: str, phone: str, draft: str) -> str:
     </div>"""
 
 
-def page(title: str, subtitle: str, body: str) -> str:
+def changes_box(handled: list) -> str:
+    """'✓ Changes I made' box for the top of the email."""
+    if not handled:
+        return ""
+    items = []
+    for _sender, said, summary in handled:
+        quote_ = html.escape(said[:160] + ("…" if len(said) > 160 else ""))
+        lines = "".join(f"<li>{html.escape(ln.lstrip('- ').strip())}</li>"
+                        for ln in summary.splitlines() if ln.strip())
+        items.append(
+            (f'<div style="color:#555;font-style:italic;margin-top:8px;">You said: "{quote_}"</div>' if said else "")
+            + f'<ul style="margin:4px 0 0 18px;padding:0;">{lines}</ul>')
+    return ('<div style="background:#eef7ee;border:1px solid #cfe8cf;border-radius:10px;'
+            'padding:12px 14px;margin:12px 0;"><b>✓ Changes I made from your replies</b>'
+            + "".join(items) + "</div>")
+
+
+def help_footer() -> str:
+    rows = "".join(
+        f'<tr><td style="padding:4px 10px 4px 0;vertical-align:top;white-space:nowrap;">'
+        f'<b>{html.escape(what)}</b></td><td style="padding:4px 0;color:#444;">'
+        f'"{html.escape(example)}"</td></tr>' for what, example in HELP_ITEMS)
+    return ('<div style="margin-top:28px;padding-top:14px;border-top:1px solid #ddd;font-size:14px;">'
+            '<b>💬 Reply to this email to change things</b>'
+            '<div style="color:#666;margin:4px 0 8px;">Write in plain words. '
+            'Changes are made before tomorrow\'s email, and listed at the top.</div>'
+            f'<table style="border-collapse:collapse;">{rows}</table></div>')
+
+
+def page(title: str, subtitle: str, body: str, top: str = "", footer: str = "") -> str:
     return f"""<html><body style="font-family:-apple-system,Helvetica,Arial,sans-serif;
         max-width:520px;margin:auto;padding:12px;">
         <h2 style="margin-bottom:2px;">{title}</h2>
         <div style="color:#666;margin-bottom:8px;">{subtitle}</div>
-        {body}</body></html>"""
+        {top}{body}{footer}</body></html>"""
 
 
-def build_winback(data: dict, drafts: dict):
+def build_winback(data: dict, drafts: dict, handled: list = None):
+    handled = handled or []
+    rules = data.get("rules", {})
     total = sum(len(data.get(key, [])) for key, _, _ in SECTIONS)
     today = date.today().strftime("%A, %B %d")
+    top, footer = changes_box(handled), help_footer()
     if total == 0:
         return "Win-back: nobody to text today", page(
-            "Players to win back", today, "<p>Nobody needs a follow-up today.</p>")
+            "Players to win back", today, "<p>Nobody needs a follow-up today.</p>", top, footer)
 
     parts = []
     for key, title, why in SECTIONS:
         people = data.get(key, [])
         if not people:
             continue
+        try:
+            why = why.format(**rules)
+        except (KeyError, IndexError):
+            pass
         parts.append(
             f'<h3 style="margin:22px 0 2px;">{title} ({len(people)})</h3>'
-            f'<div style="color:#666;font-size:14px;">{why}</div>')
+            f'<div style="color:#666;font-size:14px;">{html.escape(why)}</div>')
         for p in people:
-            details = (f'{p["total_past_visits"]} visits · last came '
+            n = p["total_past_visits"]
+            details = (f'{n} visit{"s" if n != 1 else ""} · last came '
                        f'{p["days_since_last_visit"]} days ago · '
                        f'{html.escape(p["last_session_type"])}')
             parts.append(card(p["name"], details, p["phone"],
                               drafts.get(str(p["id"]), "")))
     return (f"Win-back: {total} player(s) to text",
-            page("Players to win back", today, "".join(parts)))
+            page("Players to win back", today, "".join(parts), top, footer))
 
 
 def build_sessions(data: dict, drafts: dict):
@@ -199,23 +278,45 @@ def send_email(subject: str, html_body: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+def log_sent(data: dict) -> None:
+    """Records who was in today's email, for the cooldown."""
+    if not os.getenv("SHEET_ID"):
+        return
+    try:
+        from digest_agent import sheet as S
+        people = [(p["name"], p["phone"], title) for key, title, _ in SECTIONS
+                  for p in data.get(key, [])]
+        S.log_contacts(S.open_sheet(), people)
+    except Exception as e:
+        print(f"Could not update the Contact Log: {e}")
+
+
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "winback"
     if mode not in PROMPTS:
         sys.exit("Usage: python run_digest.py [winback|sessions]")
 
-    # The data comes straight from the code (names, phones, dates).
+    # 1. Act on the owner's replies first, so today's email follows them.
+    handled = process_replies() if mode == "winback" else []
+
+    # 2. The data comes straight from the code (names, phones, dates).
     data = get_win_back_list() if mode == "winback" else get_upcoming_sessions(1)
     if "error" in data:
         sys.exit(f"Acuity problem: {data['error']}")
 
-    # The agent writes the texts.
+    # 3. The agent writes the texts.
     drafts = parse_drafts(asyncio.run(run_agent(PROMPTS[mode])))
 
-    builder = build_winback if mode == "winback" else build_sessions
-    subject, html_body = builder(data, drafts)
+    if mode == "winback":
+        subject, html_body = build_winback(data, drafts, handled)
+    else:
+        subject, html_body = build_sessions(data, drafts)
     send_email(subject, html_body)
     print(f"Sent '{subject}' to {', '.join(DIGEST_TO)}")
+
+    # 4. Remember who was suggested, so they aren't repeated tomorrow.
+    if mode == "winback":
+        log_sent(data)
 
 
 if __name__ == "__main__":

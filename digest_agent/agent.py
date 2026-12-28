@@ -22,16 +22,8 @@ MAX_PER_REQUEST = 1000
 # other coaches get "you've got a session with Coach ___" texts.
 OWNER_CALENDAR = os.getenv("OWNER_CALENDAR", "").strip()
 
-# Win-back rules (days = days since their last visit)
-MAX_DAYS_SINCE_LAST = 100   # gone longer than this: never contact
-REGULAR_MIN_VISITS = 3
-REGULAR_MIN_DAYS, REGULAR_MAX_DAYS = 14, 45
-NEW_MAX_VISITS = 2
-NEW_MIN_DAYS, NEW_MAX_DAYS = 7, 45
-WHILE_MIN_DAYS = 46         # "been a while" runs from here to MAX_DAYS_SINCE_LAST
-
-# How many people per section, so the email stays short
-SECTION_LIMITS = {"regulars_slipping": 5, "new_players": 4, "been_a_while": 3}
+# Win-back rules now live in the "Settings" tab of the master Sheet
+# (defaults in digest_agent/sheet.py, SETTINGS).
 
 
 # ---------------------------------------------------------------------------
@@ -123,56 +115,163 @@ def friendly_error(e: Exception) -> dict:
 # TOOLS
 # The code makes the yes/no decisions; the agent only writes the messages.
 # ---------------------------------------------------------------------------
+def load_rules():
+    """Settings, Do Not Contact list and contact history from the master
+    Google Sheet. If the Sheet isn't set up or can't be reached, the
+    built-in defaults are used and nobody is skipped."""
+    from digest_agent import sheet as S
+    rules = {k: v[0] for k, v in S.SETTINGS.items()}
+    dnc, history, note = [], [], ""
+    if os.getenv("SHEET_ID"):
+        try:
+            sh = S.open_sheet()
+            rules = S.get_settings(sh)
+            dnc = S.dnc_list(sh)
+            history = S.contact_history(sh)
+        except Exception as e:
+            note = f"Could not read the Sheet, used default settings: {e}"
+    return rules, dnc, history, note
+
+
 def get_win_back_list() -> dict:
     """Finds players to reach out to, already sorted into three priority
-    sections. Nobody with an upcoming booking, and nobody gone more than
-    100 days, is ever included.
+    sections, using the owner's settings from the Sheet. Nobody with an
+    upcoming booking, nobody on the Do Not Contact list, nobody contacted
+    recently (cooldown), and nobody gone too long is ever included.
 
     Returns:
         A dict with three lists, in priority order:
-        - "regulars_slipping": 3+ visits, last came 14-45 days ago.
-        - "new_players": 1-2 visits, last came 7-45 days ago.
-        - "been_a_while": last came 46-100 days ago.
+        - "regulars_slipping": regulars who stopped booking.
+        - "new_players": came once or twice and haven't booked again.
+        - "been_a_while": gone a long time, but not too long.
         Each person has id, name, phone, last_visit, days_since_last_visit,
-        last_session_type and total_past_visits.
-        Or a dict with "error" if Acuity failed.
+        last_session_type and total_past_visits. Also "rules" (the settings
+        used). Or a dict with "error" if Acuity failed.
     """
+    from digest_agent import sheet as S
     try:
         clients = load_clients()
     except Exception as e:
         return friendly_error(e)
+    r, dnc, history, note = load_rules()
+    today = date.today()
+
+    def skipped(name: str, phone: str, last_visit: date) -> bool:
+        if any(S.names_match(d["player"], name) for d in dnc):
+            return True
+        ph = S.norm_phone(phone)
+        mine = [h for h in history
+                if (ph and h["phone"] == ph) or S.names_match(h["player"], name)]
+        cutoff = (today - timedelta(days=r["cooldown_days"])).isoformat()
+        if any(h["date"] >= cutoff for h in mine):
+            return True                              # contacted recently
+        since_visit = [h for h in mine if h["date"] > last_visit.isoformat()]
+        return len(since_visit) >= r["max_reminders"]  # reminded enough already
 
     sections = {"regulars_slipping": [], "new_players": [], "been_a_while": []}
     for c in clients.values():
         if c["upcoming"] or not c["past"]:
             continue
         last_date, last_type = max(c["past"])
-        days = (date.today() - last_date).days
+        days = (today - last_date).days
         visits = len(c["past"])
-        if days > MAX_DAYS_SINCE_LAST:
+        if days > r["max_days_since_last"] or skipped(c["name"], c["phone"], last_date):
             continue
-
         person = {
-            "id": c["id"],
-            "name": c["name"],
-            "phone": c["phone"],
-            "last_visit": last_date.isoformat(),
-            "days_since_last_visit": days,
-            "last_session_type": last_type,
-            "total_past_visits": visits,
+            "id": c["id"], "name": c["name"], "phone": c["phone"],
+            "last_visit": last_date.isoformat(), "days_since_last_visit": days,
+            "last_session_type": last_type, "total_past_visits": visits,
         }
-        if days >= WHILE_MIN_DAYS:
+        if days > r["regular_max_days"]:
             sections["been_a_while"].append(person)
-        elif visits >= REGULAR_MIN_VISITS and REGULAR_MIN_DAYS <= days <= REGULAR_MAX_DAYS:
+        elif visits >= r["regular_min_visits"] and days >= r["regular_min_days"]:
             sections["regulars_slipping"].append(person)
-        elif visits <= NEW_MAX_VISITS and NEW_MIN_DAYS <= days <= NEW_MAX_DAYS:
+        elif visits < r["regular_min_visits"] and r["new_min_days"] <= days <= r["new_max_days"]:
             sections["new_players"].append(person)
 
-    # Sort each section, then trim to its limit.
     sections["regulars_slipping"].sort(key=lambda p: (-p["total_past_visits"], p["days_since_last_visit"]))
     sections["new_players"].sort(key=lambda p: p["days_since_last_visit"])
     sections["been_a_while"].sort(key=lambda p: (-p["total_past_visits"], p["days_since_last_visit"]))
-    return {name: people[:SECTION_LIMITS[name]] for name, people in sections.items()}
+    limits = {"regulars_slipping": r["limit_regulars"], "new_players": r["limit_new"],
+              "been_a_while": r["limit_while"]}
+    out = {name: people[:limits[name]] for name, people in sections.items()}
+    out["rules"] = r
+    if note:
+        out["note"] = note
+    return out
+
+
+# ---------------------------------------------------------------------------
+# DO NOT CONTACT AND SETTINGS TOOLS
+# ---------------------------------------------------------------------------
+def add_to_do_not_contact(name: str, reason: str, until: str = "") -> dict:
+    """Stops a player from appearing in the win-back email, forever or until
+    a date. Use when the owner says to skip, stop texting, or pause someone
+    (moved away, injured, quit, traveling).
+
+    Args:
+        name: The player's full name.
+        reason: Short reason in the owner's words, e.g. "moved away".
+        until: Optional date "YYYY-MM-DD" when they can come back on the
+            list (e.g. injured until March -> "2027-03-01"). Blank = always.
+    """
+    from digest_agent import sheet as S
+    try:
+        return S.dnc_add(S.open_sheet(), name, reason, until, by="agent (owner request)")
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def remove_from_do_not_contact(name: str) -> dict:
+    """Puts a player back on the list of people who can be contacted.
+
+    Args:
+        name: The player's full name.
+    """
+    from digest_agent import sheet as S
+    try:
+        return S.dnc_remove(S.open_sheet(), name, by="agent (owner request)")
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def show_do_not_contact() -> dict:
+    """Lists everyone currently on the Do Not Contact list, with reasons."""
+    from digest_agent import sheet as S
+    try:
+        return {"do_not_contact": S.dnc_list(S.open_sheet())}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def show_settings() -> dict:
+    """Shows the current digest settings and what each one means."""
+    from digest_agent import sheet as S
+    try:
+        current = S.get_settings(S.open_sheet())
+    except Exception as e:
+        return {"error": str(e)}
+    return {k: {"value": current[k], "meaning": S.SETTINGS[k][1]} for k in S.SETTINGS}
+
+
+def update_setting(setting: str, value: str) -> dict:
+    """Changes one digest setting when the owner asks, e.g. "wait 3 weeks
+    before regulars count as slipping" -> regular_min_days = 21, or "only 3
+    people per section" -> limit_regulars, limit_new and limit_while = 3
+    (one call each). Call show_settings first if unsure which setting fits.
+
+    Args:
+        setting: One of: regular_min_visits, regular_min_days,
+            regular_max_days, new_min_days, new_max_days,
+            max_days_since_last, limit_regulars, limit_new, limit_while,
+            cooldown_days, max_reminders, sign_off.
+        value: The new value (a number for everything except sign_off).
+    """
+    from digest_agent import sheet as S
+    try:
+        return S.set_setting(S.open_sheet(), setting.strip(), value, by="agent (owner request)")
+    except Exception as e:
+        return {"error": str(e)}
 
 
 def get_upcoming_sessions(days_ahead: int = 1) -> dict:
@@ -336,6 +435,17 @@ root_agent = Agent(
         "written (never 'Coach Coach'); otherwise write 'Coach' plus their "
         "first name. Never say 'see you' "
         "or 'our session' for these.\n\n"
+        "SIGN-OFF: get_win_back_list returns rules.sign_off; if it is not blank, "
+        "end every text with it.\n\n"
+        "OWNER REPLIES: when given a reply the owner wrote to the daily email, do "
+        "what it asks with your tools: skip or pause someone -> "
+        "add_to_do_not_contact (turn 'until March' into a YYYY-MM-DD date in the "
+        "future); bring someone back -> remove_from_do_not_contact; change how the "
+        "email works -> update_setting (check show_settings if unsure); change a "
+        "player's details or notes -> update_player; questions -> answer them with "
+        "find_player, show_settings or show_do_not_contact. Never change anything "
+        "the owner did not ask for. If something needs a feature you do not have, "
+        "say it was passed on to Nina as a feature request.\n\n"
         "MASTER SHEET: to answer questions about a player (level, birth year, "
         "availability, team, notes), call find_player. To change something about "
         "a player, call update_player, but only when the owner clearly asked for "
@@ -346,5 +456,7 @@ root_agent = Agent(
         "get_booking_summary."
     ),
     tools=[get_win_back_list, get_upcoming_sessions, get_booking_summary,
-           find_player, update_player],
+           find_player, update_player, add_to_do_not_contact,
+           remove_from_do_not_contact, show_do_not_contact, show_settings,
+           update_setting],
 )
