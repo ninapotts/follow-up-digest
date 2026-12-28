@@ -240,6 +240,70 @@ def get_booking_summary() -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# MASTER SHEET TOOLS (Google Sheet "Form Responses 1")
+# ---------------------------------------------------------------------------
+def find_player(name: str) -> dict:
+    """Looks up a player in the master Google Sheet by name and returns
+    everything on their row: birth year, classification, availability,
+    team, coach, notes, goals, email, phone and so on.
+
+    Args:
+        name: The player's name, full or partial (e.g. "Jake Miller" or "Jake").
+
+    Returns:
+        {"player": {...}} for one match, {"matches": [names]} when several
+        players match (ask which one), or {"error": ...}.
+    """
+    from digest_agent import sheet as S
+    try:
+        _, tab = S.master()
+    except Exception as e:
+        return {"error": f"Could not open the master Sheet: {e}"}
+    rows = S.find_rows(tab, name)
+    if not rows:
+        return {"error": f"No player named '{name}' in the master Sheet."}
+    if len(rows) > 1:
+        return {"matches": [tab.get(tab.rows[r - 2], "Player Name") for r in rows]}
+    return {"player": S.row_as_dict(tab, rows[0])}
+
+
+def update_player(name: str, column: str, value: str) -> dict:
+    """Changes one detail about a player in the master Google Sheet, for
+    example their Classification, Coach Notes, availability or current team.
+    Only use this when the owner clearly asked for the change.
+
+    Args:
+        name: The player's full name as it appears in the Sheet.
+        column: Which column to change. Allowed: Classification, Coach,
+            Coach Notes, Ideal Weekly Training Time, Available: MONDAY ...
+            Available: FRIDAY, Training Type (Interest), Current Club,
+            Current Team, Position(s), Birth Year, Email, Phone.
+        value: The new value. For Coach Notes, include the old notes too
+            unless the owner asked to replace them.
+
+    Returns:
+        What changed (old and new value), or {"error": ...} /
+        {"matches": [...]} if the player is unclear.
+    """
+    from digest_agent import sheet as S
+    allowed = {S.norm_header(c): c for c in S.EDITABLE_COLUMNS}
+    if S.norm_header(column) not in allowed:
+        return {"error": f"'{column}' can't be changed. Allowed: {', '.join(S.EDITABLE_COLUMNS)}"}
+    try:
+        sh, tab = S.master()
+    except Exception as e:
+        return {"error": f"Could not open the master Sheet: {e}"}
+    if not tab.has(column):
+        return {"error": f"The Sheet has no '{column}' column."}
+    rows = S.find_rows(tab, name)
+    if not rows:
+        return {"error": f"No player named '{name}' in the master Sheet."}
+    if len(rows) > 1:
+        return {"matches": [tab.get(tab.rows[r - 2], "Player Name") for r in rows]}
+    return S.update_cell(sh, tab, rows[0], column, value, by="agent (owner request)")
+
+
 root_agent = Agent(
     name="digest_agent",
     model="gemini-3.5-flash-lite",
@@ -272,9 +336,15 @@ root_agent = Agent(
         "written (never 'Coach Coach'); otherwise write 'Coach' plus their "
         "first name. Never say 'see you' "
         "or 'our session' for these.\n\n"
+        "MASTER SHEET: to answer questions about a player (level, birth year, "
+        "availability, team, notes), call find_player. To change something about "
+        "a player, call update_player, but only when the owner clearly asked for "
+        "that change. If a tool returns several matches, ask which player is meant "
+        "instead of guessing. After a change, say what it was before and after.\n\n"
         "If a tool returns an error, explain it plainly instead of guessing. "
         "For an overview, a connection check, or a list of coaches, call "
         "get_booking_summary."
     ),
-    tools=[get_win_back_list, get_upcoming_sessions, get_booking_summary],
+    tools=[get_win_back_list, get_upcoming_sessions, get_booking_summary,
+           find_player, update_player],
 )

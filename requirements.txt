@@ -1,3 +1,4 @@
 google-adk
 requests
 python-dotenv
+gspread
