@@ -62,11 +62,17 @@ def fetch_owner_replies(gmail_address: str, app_password: str) -> tuple:
     conn = imaplib.IMAP4_SSL("imap.gmail.com")
     conn.login(gmail_address, app_password)
     conn.select("INBOX")
-    query = f'from:({" OR ".join(owners)}) -label:{DONE_LABEL} newer_than:14d'
+    # Note: Gmail search treats a label on ONE message as a label on the
+    # whole thread, so "-label:agent-done" would hide new replies in an old
+    # thread. Instead, search by sender and check each message's own labels.
+    query = f'from:({" OR ".join(owners)}) newer_than:14d'
     status, data = conn.search(None, "X-GM-RAW", f'"{query}"')
     found = []
     for imap_id in (data[0].split() if status == "OK" and data and data[0] else []):
-        status, parts = conn.fetch(imap_id, "(RFC822)")
+        status, labels = conn.fetch(imap_id, "(X-GM-LABELS)")
+        if status == "OK" and labels and DONE_LABEL in str(labels[0]):
+            continue                      # this message was already handled
+        status, parts = conn.fetch(imap_id, "(BODY.PEEK[])")
         if status != "OK" or not parts or not isinstance(parts[0], tuple):
             continue
         msg = email.message_from_bytes(parts[0][1])

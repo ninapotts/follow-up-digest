@@ -1,0 +1,42 @@
+name: Check replies
+
+# Google Cloud Scheduler starts this every hour from 8am to 8pm Pacific
+# (Cloud Scheduler job "check-replies"). It reads new replies from the
+# owners, applies them, and emails a short confirmation.
+on:
+  workflow_dispatch: {}   # used by Cloud Scheduler, and the "Run workflow" button
+
+# Never run at the same time as the daily digest.
+concurrency:
+  group: digest-agent
+  cancel-in-progress: false
+
+jobs:
+  replies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GOOGLE_GENAI_USE_VERTEXAI: "FALSE"
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      ACUITY_USER_ID: ${{ secrets.ACUITY_USER_ID }}
+      ACUITY_API_KEY: ${{ secrets.ACUITY_API_KEY }}
+      GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+      GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+      DIGEST_TO: ${{ secrets.DIGEST_TO }}
+      OWNER_CALENDAR: ${{ secrets.OWNER_CALENDAR }}
+      SHEET_ID: ${{ secrets.SHEET_ID }}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+      OWNER_EMAILS: ${{ secrets.OWNER_EMAILS }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install packages
+        run: pip install -r requirements.txt
+
+      - name: Handle replies
+        run: python run_digest.py replies

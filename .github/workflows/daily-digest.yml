@@ -6,6 +6,11 @@ name: Daily digest
 on:
   workflow_dispatch: {}   # used by Cloud Scheduler, and the "Run workflow" button
 
+# Never run at the same time as the hourly reply check.
+concurrency:
+  group: digest-agent
+  cancel-in-progress: false
+
 jobs:
   digest:
     runs-on: ubuntu-latest
@@ -28,6 +33,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip            # reuse downloaded packages, so runs are faster
 
       - name: Install packages
         run: pip install -r requirements.txt

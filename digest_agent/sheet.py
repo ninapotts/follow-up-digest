@@ -72,10 +72,29 @@ def client() -> gspread.Client:
     return gspread.service_account(filename=path)
 
 
+def robot_email() -> str:
+    raw = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    try:
+        if raw:
+            return json.loads(raw).get("client_email", "")
+        with open(os.path.join(os.path.dirname(__file__), "service_account.json")) as f:
+            return json.load(f).get("client_email", "")
+    except Exception:
+        return "(the service account)"
+
+
 def open_sheet():
     if not SHEET_ID:
         raise RuntimeError("SHEET_ID is missing from .env / GitHub secrets")
-    return client().open_by_key(SHEET_ID)
+    try:
+        return client().open_by_key(SHEET_ID)
+    except PermissionError:
+        raise RuntimeError(f"No access to the Sheet. Share it with {robot_email()} as Editor.") from None
+    except gspread.SpreadsheetNotFound:
+        raise RuntimeError("Sheet not found: check SHEET_ID, and that it's shared with "
+                           f"{robot_email()} as Editor.") from None
+    except FileNotFoundError:
+        raise RuntimeError("digest_agent/service_account.json is missing.") from None
 
 
 class Tab:
@@ -326,3 +345,62 @@ def log_contacts(sh, people: list) -> None:
         today = datetime.now().date().isoformat()
         contact_ws(sh).append_rows([[today, n, p, s] for n, p, s in people],
                                    value_input_option="RAW")
+
+
+# ---------------------------------------------------------------------------
+# Message Rules tab: how the texts should be written
+# ---------------------------------------------------------------------------
+RULES_TAB = "Message Rules"
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+def rules_ws(sh):
+    return ensure_tab(sh, RULES_TAB, ["Rule", "Applies to", "Until (blank = always)", "Added", "By"],
+                      [["Keep every text short, warm and casual, like a coach texting a player.",
+                        "all", "", datetime.now().date().isoformat(), "default"]])
+
+
+def rules_list(sh, today=None) -> list:
+    """Active rules. 'Applies to' can be: all, a weekday (e.g. monday),
+    or a section (regulars_slipping, new_players, been_a_while).
+    Weekday rules only come back on that weekday."""
+    today = today or datetime.now().date()
+    weekday = WEEKDAYS[today.weekday()]
+    out = []
+    for i, row in enumerate(rules_ws(sh).get_all_values()[1:], start=2):
+        row = row + [""] * 5
+        rule, applies, until = row[0].strip(), (row[1].strip().lower() or "all"), row[2].strip()
+        if not rule or (until and until < today.isoformat()):
+            continue
+        if applies in WEEKDAYS and applies != weekday:
+            continue
+        out.append({"row": i, "rule": rule, "applies_to": applies, "until": until})
+    return out
+
+
+def rule_add(sh, rule: str, applies_to: str, until: str, by: str) -> dict:
+    applies_to = (applies_to or "all").strip().lower()
+    if until:
+        try:
+            until = datetime.strptime(until.strip(), "%Y-%m-%d").date().isoformat()
+        except ValueError:
+            return {"error": "The 'until' date must look like 2027-01-05."}
+    rules_ws(sh).append_row([rule, applies_to, until, datetime.now().date().isoformat(), by],
+                            value_input_option="RAW")
+    write_log(sh, [("Message rule added", "", applies_to, "", rule, by)])
+    return {"added_rule": rule, "applies_to": applies_to, "until": until or "always"}
+
+
+def rule_remove(sh, text: str, by: str) -> dict:
+    """Removes every rule containing `text` (case-insensitive)."""
+    ws = rules_ws(sh)
+    rows = ws.get_all_values()
+    needle = text.strip().lower()
+    hits = [i for i, r in enumerate(rows[1:], start=2) if r and needle and needle in r[0].lower()]
+    if not hits:
+        return {"error": f"No rule contains '{text}'."}
+    removed = [rows[i - 1][0] for i in hits]
+    for i in reversed(hits):
+        ws.delete_rows(i)
+    write_log(sh, [("Message rule removed", "", "", r, "", by) for r in removed])
+    return {"removed_rules": removed}

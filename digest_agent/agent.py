@@ -121,16 +121,17 @@ def load_rules():
     built-in defaults are used and nobody is skipped."""
     from digest_agent import sheet as S
     rules = {k: v[0] for k, v in S.SETTINGS.items()}
-    dnc, history, note = [], [], ""
+    dnc, history, msg_rules, note = [], [], [], ""
     if os.getenv("SHEET_ID"):
         try:
             sh = S.open_sheet()
             rules = S.get_settings(sh)
             dnc = S.dnc_list(sh)
             history = S.contact_history(sh)
+            msg_rules = [{k: r[k] for k in ("rule", "applies_to")} for r in S.rules_list(sh)]
         except Exception as e:
             note = f"Could not read the Sheet, used default settings: {e}"
-    return rules, dnc, history, note
+    return rules, dnc, history, msg_rules, note
 
 
 def get_win_back_list() -> dict:
@@ -153,7 +154,7 @@ def get_win_back_list() -> dict:
         clients = load_clients()
     except Exception as e:
         return friendly_error(e)
-    r, dnc, history, note = load_rules()
+    r, dnc, history, msg_rules, note = load_rules()
     today = date.today()
 
     def skipped(name: str, phone: str, last_visit: date) -> bool:
@@ -196,9 +197,59 @@ def get_win_back_list() -> dict:
               "been_a_while": r["limit_while"]}
     out = {name: people[:limits[name]] for name, people in sections.items()}
     out["rules"] = r
+    out["message_rules"] = msg_rules
+    out["today"] = today.strftime("%A")
     if note:
         out["note"] = note
     return out
+
+
+# ---------------------------------------------------------------------------
+# MESSAGE RULES TOOLS
+# ---------------------------------------------------------------------------
+def add_message_rule(rule: str, applies_to: str = "all", until: str = "") -> dict:
+    """Saves a rule for how texts should be written, when the owner asks for
+    a change in wording, tone, greetings or what to mention.
+
+    Args:
+        rule: The rule as a clear instruction, e.g. "Start with 'Hope you had
+            a good weekend'", "Never say 'miss you'", "Mention winter camp
+            Dec 22-24".
+        applies_to: "all", a weekday ("monday" ... "sunday"), or a section
+            ("regulars_slipping", "new_players", "been_a_while").
+        until: Optional last date "YYYY-MM-DD" (e.g. for a camp that ends).
+    """
+    from digest_agent import sheet as S
+    try:
+        return S.rule_add(S.open_sheet(), rule, applies_to, until, by="agent (owner request)")
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def remove_message_rule(text: str) -> dict:
+    """Removes message rules containing the given words, when the owner asks
+    to stop doing something.
+
+    Args:
+        text: A few words from the rule, e.g. "winter camp".
+    """
+    from digest_agent import sheet as S
+    try:
+        return S.rule_remove(S.open_sheet(), text, by="agent (owner request)")
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def show_message_rules() -> dict:
+    """Lists all message rules (including weekday rules for other days)."""
+    from digest_agent import sheet as S
+    try:
+        ws = S.rules_ws(S.open_sheet())
+        return {"message_rules": [{"rule": r[0], "applies_to": r[1] if len(r) > 1 else "all",
+                                   "until": r[2] if len(r) > 2 else ""}
+                                  for r in ws.get_all_values()[1:] if r and r[0].strip()]}
+    except Exception as e:
+        return {"error": str(e)}
 
 
 # ---------------------------------------------------------------------------
@@ -435,13 +486,20 @@ root_agent = Agent(
         "written (never 'Coach Coach'); otherwise write 'Coach' plus their "
         "first name. Never say 'see you' "
         "or 'our session' for these.\n\n"
+        "MESSAGE RULES: get_win_back_list returns message_rules, the owner's own "
+        "rules for wording. Follow every one exactly. A rule whose applies_to is "
+        "'all' or today's weekday applies to every text; a rule for a section "
+        "(regulars_slipping, new_players, been_a_while) applies only to texts in "
+        "that section. The owner's rules win over the general style above.\n\n"
         "SIGN-OFF: get_win_back_list returns rules.sign_off; if it is not blank, "
         "end every text with it.\n\n"
         "OWNER REPLIES: when given a reply the owner wrote to the daily email, do "
         "what it asks with your tools: skip or pause someone -> "
         "add_to_do_not_contact (turn 'until March' into a YYYY-MM-DD date in the "
         "future); bring someone back -> remove_from_do_not_contact; change how the "
-        "email works -> update_setting (check show_settings if unsure); change a "
+        "email works -> update_setting (check show_settings if unsure); change the "
+        "wording, tone, greetings or what texts mention -> add_message_rule (or "
+        "remove_message_rule to stop one; show_message_rules to list them); change a "
         "player's details or notes -> update_player; questions -> answer them with "
         "find_player, show_settings or show_do_not_contact. Never change anything "
         "the owner did not ask for. If something needs a feature you do not have, "
@@ -458,5 +516,6 @@ root_agent = Agent(
     tools=[get_win_back_list, get_upcoming_sessions, get_booking_summary,
            find_player, update_player, add_to_do_not_contact,
            remove_from_do_not_contact, show_do_not_contact, show_settings,
-           update_setting],
+           update_setting, add_message_rule, remove_message_rule,
+           show_message_rules],
 )

@@ -1,9 +1,8 @@
 """Runs the digest agent once and emails the result.
 
-    python run_digest.py winback    -> "Players to win back" email
-    python run_digest.py sessions   -> "Tomorrow's sessions" email
-
-GitHub Actions runs both every morning.
+    python run_digest.py winback    -> "Players to win back" email (daily, 6:45am)
+    python run_digest.py replies    -> handle new email replies and confirm (hourly)
+    python run_digest.py sessions   -> "Tomorrow's sessions" email (not scheduled)
 """
 import asyncio
 import html
@@ -80,6 +79,9 @@ HELP_ITEMS = [
     ("Change the size", "Only show 3 people per section"),
     ("Change the cooldown", "Don't show the same person again for a month"),
     ("Sign your texts", "End every text with '- Coach Nick'"),
+    ("Change the wording", "On Mondays, start with 'Hope you had a good weekend'"),
+    ("Mention something", "Mention winter camp Dec 22–24 until Dec 21"),
+    ("Stop a wording rule", "Stop mentioning winter camp"),
     ("Ask a question", "What level is Jake Miller? / Who's on the do-not-contact list?"),
 ]
 
@@ -106,8 +108,12 @@ async def run_agent(prompt: str) -> str:
 def process_replies() -> list:
     """Handles the owner's email replies. Returns [(sender, what they wrote, summary)]."""
     results = []
+    if not replies.owner_emails():
+        print("OWNER_EMAILS is not set, so replies are not checked.")
+        return results
     try:
         conn, found = replies.fetch_owner_replies(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+        print(f"Checked replies: {len(found)} new")
     except Exception as e:
         print(f"Could not read replies: {e}")
         return [("", "", f"- Couldn't check your replies today ({e}). They'll be read tomorrow.")]
@@ -202,7 +208,8 @@ def help_footer() -> str:
     return ('<div style="margin-top:28px;padding-top:14px;border-top:1px solid #ddd;font-size:14px;">'
             '<b>💬 Reply to this email to change things</b>'
             '<div style="color:#666;margin:4px 0 8px;">Write in plain words. '
-            'Changes are made before tomorrow\'s email, and listed at the top.</div>'
+            'Replies are checked every hour from 8am to 8pm, and you\'ll get a '
+            'confirmation email listing what changed.</div>'
             f'<table style="border-collapse:collapse;">{rows}</table></div>')
 
 
@@ -288,13 +295,27 @@ def log_sent(data: dict) -> None:
                   for p in data.get(key, [])]
         S.log_contacts(S.open_sheet(), people)
     except Exception as e:
-        print(f"Could not update the Contact Log: {e}")
+        print(f"Could not update the Contact Log: {e or type(e).__name__}")
+
+
+def confirm_replies() -> None:
+    """Hourly: handle new replies and email a short confirmation."""
+    handled = process_replies()
+    if not handled:
+        print("No new replies.")
+        return
+    when = date.today().strftime("%A, %B %d")
+    send_email("✓ Got it: changes from your reply",
+               page("Got it", when, "", changes_box(handled), help_footer()))
+    print(f"Sent confirmation for {len(handled)} reply(ies)")
 
 
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "winback"
+    if mode == "replies":
+        return confirm_replies()
     if mode not in PROMPTS:
-        sys.exit("Usage: python run_digest.py [winback|sessions]")
+        sys.exit("Usage: python run_digest.py [winback|replies|sessions]")
 
     # 1. Act on the owner's replies first, so today's email follows them.
     handled = process_replies() if mode == "winback" else []
