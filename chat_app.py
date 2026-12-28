@@ -175,6 +175,7 @@ PAGE = """<!DOCTYPE html>
   .chips { display:flex; flex-wrap:wrap; gap:6px; justify-content:center; margin:8px 0 14px; }
   .chips button { border:1px solid #d0d7e2; background:#fff; border-radius:16px; padding:7px 11px;
                   font-size:13px; color:#333; }
+  .chips button.fill { border-style:dashed; color:#1a73e8; }
   form { display:none; gap:8px; padding:10px; background:#fff; border-top:1px solid #e3e3e3;
          padding-bottom:max(10px, env(safe-area-inset-bottom)); }
   textarea { flex:1; resize:none; border:1px solid #ccc; border-radius:18px; padding:9px 13px;
@@ -194,9 +195,18 @@ PAGE = """<!DOCTYPE html>
   <div class="hint">Ask about players, groups and who to text. Changes you ask for are saved to the Sheet.</div>
   <div class="chips">
     <button>Is there anyone else I should add to today's groups?</button>
+    <button>Which groups have open spots this week?</button>
     <button>Who should I text today?</button>
+    <button>Who filled out the interest form but isn't scheduled yet?</button>
     <button>Who's on the do-not-contact list?</button>
+    <button>What message rules do you have?</button>
+    <button>Show my current settings</button>
+    <button class="fill">What level is …?</button>
+    <button class="fill">Write a text to …'s parent about …</button>
+    <button class="fill">I contacted … from the interest form</button>
+    <button class="fill">Skip … until …</button>
   </div>
+  <div class="hint" style="margin-top:-6px;">Buttons with … fill in the box so you can add a name first.</div>
 </div>
 <form id="f"><textarea id="t" rows="1" placeholder="Ask anything…"></textarea><button id="send">Send</button></form>
 <script>
@@ -249,7 +259,13 @@ async function ask(text) {
 }
 document.getElementById('f').addEventListener('submit', e => { e.preventDefault(); ask(t.value); });
 t.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ask(t.value); } });
-document.querySelectorAll('.chips button').forEach(b => b.addEventListener('click', () => ask(b.textContent)));
+document.querySelectorAll('.chips button').forEach(b => b.addEventListener('click', () => {
+  const text = b.textContent;
+  if (!b.classList.contains('fill')) { ask(text); return; }
+  // Put it in the box and select the first "…" so he can type the name.
+  t.value = text; t.focus();
+  const i = text.indexOf('…'); t.setSelectionRange(i, i + 1);
+}));
 document.getElementById('newchat').addEventListener('click', () => {
   newChat = true; chat.querySelectorAll('.msg').forEach(m => m.remove());
 });
