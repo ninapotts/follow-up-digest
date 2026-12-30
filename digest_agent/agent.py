@@ -1104,8 +1104,9 @@ def search_players(gender: str = "", birth_years: str = "", team_or_club: str = 
             "2013, 2015". Blank = any.
         team_or_club: words to look for in Current Club or Current Team,
             e.g. "surf", "san juan", "u12 ecnl". Blank = any.
-        classification: a rating like "B+" (exactly that), or "B+ or better" /
-            "B+ and up" (that rating or higher). Blank = any.
+        classification: the player's level (Classification column): "B+"
+            (exactly), "B+ or better", "B or lower", or a range "B to A-".
+            Blank = any.
         available_day: a weekday ("tuesday") to keep only players not marked
             "No" for it; those who said they're free come first. Blank = any.
         include_wait_list: also search the Wait List tab.
@@ -1135,9 +1136,20 @@ def search_players(gender: str = "", birth_years: str = "", team_or_club: str = 
 
     words = [w for w in re.findall(r"[a-z0-9]+", team_or_club.lower())
              if w not in ("fc", "sc", "soccer", "club", "team", "the")]
+    # Level: "B+", "B+ or better", "B or lower", "B to A-"
     cls = classification.strip().upper()
-    at_least = bool(re.search(r"(OR BETTER|AND UP|\+ ?AND ABOVE|OR HIGHER|ABOVE)", cls))
-    min_rating = rating_value(re.split(r"\s", cls)[0]) if cls else None
+    levels = [rating_value(x) for x in re.findall(r"[ABC][+-]?(?![A-Z])", cls)]
+    levels = [x for x in levels if x is not None]
+    lo_level = hi_level = None
+    if levels:
+        if len(levels) >= 2:
+            lo_level, hi_level = min(levels[:2]), max(levels[:2])
+        elif re.search(r"(OR BETTER|AND UP|AND ABOVE|OR HIGHER|ABOVE|AT LEAST|\+$)", cls.replace(cls.split()[0], "", 1)):
+            lo_level = levels[0]
+        elif re.search(r"(OR LOWER|OR BELOW|AND BELOW|AND UNDER|OR WORSE|BELOW|UNDER|AT MOST)", cls):
+            hi_level = levels[0]
+        else:
+            lo_level = hi_level = levels[0]
     day = available_day.strip().title()
 
     found = []
@@ -1152,10 +1164,10 @@ def search_players(gender: str = "", birth_years: str = "", team_or_club: str = 
             hay = f'{p["club_raw"]} {p["team_raw"]}'.lower()
             if not all(w in hay for w in words):
                 continue
-        if min_rating is not None:
+        if lo_level is not None or hi_level is not None:
             if p["rating"] is None:
                 continue
-            if (at_least and p["rating"] < min_rating) or (not at_least and p["rating"] != min_rating):
+            if (lo_level is not None and p["rating"] < lo_level) or (hi_level is not None and p["rating"] > hi_level):
                 continue
         avail = ""
         if day:
@@ -1388,7 +1400,7 @@ root_agent = Agent(
         "and order group fillers and new-to-group suggestions (players marked 'No' "
         "for a day are skipped). Confirm what you changed.\n\n"
         "PLAYER LISTS: to list or count players by gender, birth year, team or "
-        "club, rating or weekday availability (e.g. 'all 2015 boys on Surf', 'B+ "
+        "club, level/rating (Classification) or weekday availability (e.g. 'all 2015 boys on Surf', 'B+ "
         "or better girls born 2012-2013'), call search_players with the filters "
         "that apply. Show name, birth year, rating and team, keep it short, and "
         "say the total count.\n\n"
