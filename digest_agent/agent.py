@@ -264,6 +264,10 @@ def load_roster() -> list:
                 "interest": t.get(row, "Training Type (Interest)").lower(),
                 "club": club_value(t.get(row, "Current Club"), t.get(row, "Current Team")),
                 "club_text": t.get(row, "Current Club") or t.get(row, "Current Team"),
+                "club_raw": t.get(row, "Current Club"),
+                "team_raw": t.get(row, "Current Team"),
+                "positions": t.get(row, "Position(s)"),
+                "coach": t.get(row, "Coach"),
                 "availability": {d: t.get(row, f"Available: {d.upper()}").strip()
                                  for d in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")},
                 "waitlisted": waitlisted,
@@ -1087,6 +1091,94 @@ def get_booking_summary() -> dict:
 # ---------------------------------------------------------------------------
 # MASTER SHEET TOOLS (Google Sheet "Form Responses 1")
 # ---------------------------------------------------------------------------
+def search_players(gender: str = "", birth_years: str = "", team_or_club: str = "",
+                   classification: str = "", available_day: str = "",
+                   include_wait_list: bool = True, limit: int = 40) -> dict:
+    """Lists players from the master Sheet that match ALL the filters given.
+    Use for questions like "all 2015 boys", "girls born 2012-2013 on Surf",
+    "B+ or better 2014 boys free on Tuesdays", "who plays for San Juan SC".
+
+    Args:
+        gender: "boys"/"male"/"M" or "girls"/"female"/"F". Blank = any.
+        birth_years: one year "2015", a range "2014-2016", or a list
+            "2013, 2015". Blank = any.
+        team_or_club: words to look for in Current Club or Current Team,
+            e.g. "surf", "san juan", "u12 ecnl". Blank = any.
+        classification: a rating like "B+" (exactly that), or "B+ or better" /
+            "B+ and up" (that rating or higher). Blank = any.
+        available_day: a weekday ("tuesday") to keep only players not marked
+            "No" for it; those who said they're free come first. Blank = any.
+        include_wait_list: also search the Wait List tab.
+        limit: max players to return.
+
+    Returns:
+        {"count": total matches, "players": [name, gender, birth_year,
+        classification, club, team, positions, coach, availability, phone,
+        waitlisted]} sorted by birth year, then rating (best first).
+    """
+    roster = load_roster()
+    if not roster:
+        return {"error": "Couldn't read the master Sheet (is SHEET_ID set and shared with the robot?)."}
+
+    want_gender = gender_value(gender) if gender.strip() else ""
+    if gender.strip().lower() in ("boy", "boys"):
+        want_gender = "M"
+    if gender.strip().lower() in ("girl", "girls"):
+        want_gender = "F"
+
+    # "2015", "2014-2016", "2014 to 2016", "2013, 2015"
+    nums = [int(y) for y in re.findall(r"(?:19|20)\d\d", birth_years or "")]
+    if len(nums) == 2 and re.search(r"\d\s*(?:-|\u2013|to)\s*(?:19|20)\d\d", birth_years):
+        years = set(range(min(nums), max(nums) + 1))
+    else:
+        years = set(nums)
+
+    words = [w for w in re.findall(r"[a-z0-9]+", team_or_club.lower())
+             if w not in ("fc", "sc", "soccer", "club", "team", "the")]
+    cls = classification.strip().upper()
+    at_least = bool(re.search(r"(OR BETTER|AND UP|\+ ?AND ABOVE|OR HIGHER|ABOVE)", cls))
+    min_rating = rating_value(re.split(r"\s", cls)[0]) if cls else None
+    day = available_day.strip().title()
+
+    found = []
+    for p in roster:
+        if p["waitlisted"] and not include_wait_list:
+            continue
+        if want_gender and p["gender"] != want_gender:
+            continue
+        if years and p["birth_year"] not in years:
+            continue
+        if words:
+            hay = f'{p["club_raw"]} {p["team_raw"]}'.lower()
+            if not all(w in hay for w in words):
+                continue
+        if min_rating is not None:
+            if p["rating"] is None:
+                continue
+            if (at_least and p["rating"] < min_rating) or (not at_least and p["rating"] != min_rating):
+                continue
+        avail = ""
+        if day:
+            avail = p["availability"].get(day, "")
+            if avail.lower() in NEGATIVE:
+                continue
+        found.append({
+            "name": p["name"], "gender": {"M": "boy", "F": "girl"}.get(p["gender"], ""),
+            "birth_year": p["birth_year"], "classification": p["rating_text"],
+            "club": p["club_raw"], "team": p["team_raw"], "positions": p["positions"],
+            "coach": p["coach"], "phone": p["phone_raw"], "waitlisted": p["waitlisted"],
+            "availability": {d: v for d, v in p["availability"].items() if v},
+            "_free": bool(avail),
+        })
+    found.sort(key=lambda x: (not x["_free"], x["birth_year"] or 0,
+                              -(rating_value(x["classification"]) if rating_value(x["classification"]) is not None else -1),
+                              x["name"]))
+    for x in found:
+        x.pop("_free")
+    return {"count": len(found), "players": found[:max(1, limit)]}
+
+
+
 def find_player(name: str) -> dict:
     """Looks up a player in the master Google Sheet by name and returns
     everything on their row: birth year, classification, availability,
@@ -1295,6 +1387,11 @@ root_agent = Agent(
         "day to 'No'. There are no weekend columns. This availability is used to pick "
         "and order group fillers and new-to-group suggestions (players marked 'No' "
         "for a day are skipped). Confirm what you changed.\n\n"
+        "PLAYER LISTS: to list or count players by gender, birth year, team or "
+        "club, rating or weekday availability (e.g. 'all 2015 boys on Surf', 'B+ "
+        "or better girls born 2012-2013'), call search_players with the filters "
+        "that apply. Show name, birth year, rating and team, keep it short, and "
+        "say the total count.\n\n"
         "MASTER SHEET: to answer questions about a player (level, birth year, "
         "availability, team, notes), call find_player. To change something about "
         "a player, call update_player, but only when the owner clearly asked for "
@@ -1305,7 +1402,7 @@ root_agent = Agent(
         "get_booking_summary."
     ),
     tools=[get_win_back_list, get_upcoming_sessions, get_booking_summary,
-           find_player, update_player, add_to_do_not_contact,
+           find_player, update_player, search_players, add_to_do_not_contact,
            remove_from_do_not_contact, show_do_not_contact, show_settings,
            update_setting, add_message_rule, remove_message_rule,
            show_message_rules, get_group_suggestions, get_interest_signups,

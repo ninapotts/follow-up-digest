@@ -201,6 +201,7 @@ PAGE = """<!DOCTYPE html>
     <button>Who's on the do-not-contact list?</button>
     <button>What message rules do you have?</button>
     <button>Show my current settings</button>
+    <button class="fill">List all … born … on …</button>
     <button class="fill">What level is …?</button>
     <button class="fill">Write a text to …'s parent about …</button>
     <button class="fill">I contacted … from the interest form</button>
